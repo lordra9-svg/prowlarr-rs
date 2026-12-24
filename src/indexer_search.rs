@@ -169,6 +169,7 @@ pub fn parse_caps(xml: &str) -> Result<(), String> {
     let mut reader = Reader::from_str(xml);
     let mut depth = 0usize;
     let mut root: Option<String> = None;
+    let mut root_closed = false;
 
     loop {
         match reader
@@ -176,9 +177,15 @@ pub fn parse_caps(xml: &str) -> Result<(), String> {
             .map_err(|_| "invalid XML response".to_string())?
         {
             Event::Start(element) => {
+                if root_closed {
+                    return Err("invalid XML response: content outside document root".to_string());
+                }
                 let name = local_name(&element);
                 if name == "error" {
                     return Err(error_element_message(&element));
+                }
+                if depth == 0 && root.is_some() {
+                    return Err("invalid XML response: multiple root elements".to_string());
                 }
                 if root.is_none() {
                     root = Some(name);
@@ -186,12 +193,19 @@ pub fn parse_caps(xml: &str) -> Result<(), String> {
                 depth += 1;
             }
             Event::Empty(element) => {
+                if root_closed {
+                    return Err("invalid XML response: content outside document root".to_string());
+                }
                 let name = local_name(&element);
                 if name == "error" {
                     return Err(error_element_message(&element));
                 }
-                if root.is_none() {
+                if depth == 0 {
+                    if root.is_some() {
+                        return Err("invalid XML response: multiple root elements".to_string());
+                    }
                     root = Some(name);
+                    root_closed = true;
                 }
             }
             Event::End(_) => {
@@ -199,13 +213,34 @@ pub fn parse_caps(xml: &str) -> Result<(), String> {
                     return Err("invalid XML response".to_string());
                 }
                 depth -= 1;
+                if depth == 0 {
+                    root_closed = true;
+                }
+            }
+            Event::Text(text) => {
+                if depth == 0 {
+                    let raw = text
+                        .decode()
+                        .map_err(|_| "invalid XML response".to_string())?;
+                    reject_text_outside_root(&raw)?;
+                }
+            }
+            Event::CData(data) => {
+                if depth == 0 {
+                    reject_text_outside_root(&String::from_utf8_lossy(&data.into_inner()))?;
+                }
+            }
+            Event::GeneralRef(_) => {
+                if depth == 0 {
+                    return Err("invalid XML response: content outside document root".to_string());
+                }
             }
             Event::Eof => break,
             _ => {}
         }
     }
 
-    if depth != 0 {
+    if depth != 0 || !root_closed {
         return Err("invalid XML response: incomplete document".to_string());
     }
     if root.as_deref() != Some("caps") {
@@ -214,11 +249,20 @@ pub fn parse_caps(xml: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn reject_text_outside_root(text: &str) -> Result<(), String> {
+    if text.chars().all(char::is_whitespace) {
+        Ok(())
+    } else {
+        Err("invalid XML response: text outside document root".to_string())
+    }
+}
+
 pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, String> {
     let mut reader = Reader::from_str(xml);
     let mut releases = Vec::new();
     let mut depth = 0usize;
     let mut root: Option<String> = None;
+    let mut root_closed = false;
     let mut found_rss = false;
     let mut found_channel = false;
     let mut in_item = false;
@@ -232,9 +276,15 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
             .map_err(|_| "invalid XML response".to_string())?
         {
             Event::Start(element) => {
+                if root_closed {
+                    return Err("invalid XML response: content outside document root".to_string());
+                }
                 let name = local_name(&element);
                 if name == "error" {
                     return Err(error_element_message(&element));
+                }
+                if depth == 0 && root.is_some() {
+                    return Err("invalid XML response: multiple root elements".to_string());
                 }
                 if root.is_none() {
                     root = Some(name.clone());
@@ -263,12 +313,19 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 }
             }
             Event::Empty(element) => {
+                if root_closed {
+                    return Err("invalid XML response: content outside document root".to_string());
+                }
                 let name = local_name(&element);
                 if name == "error" {
                     return Err(error_element_message(&element));
                 }
-                if root.is_none() {
+                if depth == 0 {
+                    if root.is_some() {
+                        return Err("invalid XML response: multiple root elements".to_string());
+                    }
                     root = Some(name.clone());
+                    root_closed = true;
                 }
                 if name == "rss" {
                     found_rss = true;
@@ -287,19 +344,28 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 }
             }
             Event::Text(text) => {
-                if in_item && current_field.is_some() {
-                    let raw = text.decode().map_err(|_| "invalid XML text".to_string())?;
+                let raw = text.decode().map_err(|_| "invalid XML text".to_string())?;
+                if depth == 0 {
+                    reject_text_outside_root(&raw)?;
+                } else if in_item && current_field.is_some() {
                     let value = quick_xml::escape::unescape(&raw)
                         .map_err(|_| "invalid XML text".to_string())?;
                     field_text.push_str(&value);
                 }
             }
             Event::CData(data) => {
-                if in_item && current_field.is_some() {
-                    field_text.push_str(&String::from_utf8_lossy(&data.into_inner()));
+                let raw = data.into_inner();
+                let content = String::from_utf8_lossy(&raw);
+                if depth == 0 {
+                    reject_text_outside_root(&content)?;
+                } else if in_item && current_field.is_some() {
+                    field_text.push_str(&content);
                 }
             }
             Event::GeneralRef(reference) => {
+                if depth == 0 {
+                    return Err("invalid XML response: content outside document root".to_string());
+                }
                 if in_item && current_field.is_some() {
                     let raw = reference
                         .decode()
@@ -315,6 +381,9 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                     return Err("invalid XML response".to_string());
                 }
                 depth -= 1;
+                if depth == 0 {
+                    root_closed = true;
+                }
                 let name = String::from_utf8_lossy(element.name().local_name().as_ref())
                     .to_ascii_lowercase();
                 if name == "item" {
@@ -338,7 +407,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
         }
     }
 
-    if depth != 0 {
+    if depth != 0 || !root_closed {
         return Err("invalid XML response: incomplete document".to_string());
     }
     if root.as_deref() != Some("rss") || !found_rss || !found_channel {
@@ -737,10 +806,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_rss_and_incomplete_xml() {
+    fn rejects_non_rss_content_outside_root_and_incomplete_xml() {
         assert!(parse_releases(&indexer(), "<html><body>login</body></html>").is_err());
         assert!(parse_releases(&indexer(), "<rss><channel>").is_err());
         assert!(parse_releases(&indexer(), "<rss></rss>").is_err());
+        assert!(parse_releases(&indexer(), "<rss><channel/></rss><p/>").is_err());
+        assert!(parse_releases(&indexer(), "<rss><channel/></rss>text").is_err());
+        assert!(parse_releases(&indexer(), "text<rss><channel/></rss>").is_err());
     }
 
     #[test]
@@ -755,5 +827,8 @@ mod tests {
         assert!(parse_caps("<rss/>").is_err());
         assert!(parse_caps("<caps>").is_err());
         assert!(parse_caps("<foo><caps/></foo>").is_err());
+        assert!(parse_caps("<caps/><p>login</p>").is_err());
+        assert!(parse_caps("<caps/>text").is_err());
+        assert!(parse_caps("text<caps/>").is_err());
     }
 }

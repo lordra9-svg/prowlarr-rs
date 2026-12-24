@@ -48,6 +48,11 @@ sends the key unencrypted on the network. Indexer requests disable automatic `Re
 and only follow redirects to the same scheme, host and port. Changing an indexer's base URL
 requires supplying its API key again instead of reusing the masked/retained credential.
 
+Upgrading from a build before outbound search existed runs migration `0004`, which disables
+existing indexers and clears their stored API keys. Re-enter the key and enable each indexer
+before searching. Indexer requests share a four-worker limit across searches, and combined
+search responses are capped at 5,000 releases.
+
 ## Verify
 
 ```bash

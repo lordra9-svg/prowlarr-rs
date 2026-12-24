@@ -190,7 +190,7 @@ async fn system_status_matches_prowlarr_v1_resource() {
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["databaseType"], "sqLite");
     assert_eq!(body["authentication"], "forms");
-    assert_eq!(body["migrationVersion"], 3);
+    assert_eq!(body["migrationVersion"], 4);
     assert_eq!(body["mode"], "console");
     assert_eq!(body["runtimeName"], "rust");
     assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
@@ -750,7 +750,7 @@ async fn search_restricts_redirects_to_the_same_origin() {
     let hostile_url = start_mock(Router::new().route(
         "/api",
         get(move || {
-            let target = format!("{target_url}/api?t=search&q=matrix");
+            let target = format!("{target_url}?t=search&q=matrix");
             async move { (StatusCode::FOUND, [(header::LOCATION, target)], "").into_response() }
         }),
     ))
@@ -763,13 +763,33 @@ async fn search_restricts_redirects_to_the_same_origin() {
 
 #[tokio::test]
 async fn search_rejects_oversized_responses_before_buffering_all() {
-    async fn oversized_mock() -> Response {
-        let body = vec![b'x'; 16 * 1024 * 1024 + 1];
-        (StatusCode::OK, body).into_response()
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::body::Body;
+    use axum::extract::State;
+    use futures_util::stream;
+
+    async fn oversized_stream(State(yielded): State<Arc<AtomicUsize>>) -> Response {
+        let stream = stream::iter((0..512).map(move |_| {
+            yielded.fetch_add(65_536, Ordering::SeqCst);
+            Ok::<Vec<u8>, std::io::Error>(vec![b'x'; 65_536])
+        }));
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .body(Body::from_stream(stream))
+            .unwrap()
     }
 
+    let yielded = Arc::new(AtomicUsize::new(0));
     let app = test_app().await;
-    let oversized_url = start_mock(Router::new().route("/api", get(oversized_mock))).await;
+    let oversized_url = start_mock(
+        Router::new()
+            .route("/api", get(oversized_stream))
+            .with_state(yielded.clone()),
+    )
+    .await;
     create_indexer(&app, "Oversized", "newznab", &oversized_url).await;
 
     let response = search(&app, "/api/v1/search?query=matrix").await;
@@ -780,6 +800,15 @@ async fn search_rejects_oversized_responses_before_buffering_all() {
             .as_str()
             .unwrap()
             .contains("indexer response exceeds")
+    );
+    let bytes_read = yielded.load(Ordering::SeqCst);
+    assert!(
+        bytes_read >= 16 * 1024 * 1024,
+        "the request must reach the boundary, read {bytes_read}"
+    );
+    assert!(
+        bytes_read < 24 * 1024 * 1024,
+        "the whole 32 MiB body was buffered, read {bytes_read}"
     );
 }
 

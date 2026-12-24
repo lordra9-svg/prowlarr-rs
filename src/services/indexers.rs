@@ -31,6 +31,7 @@ pub struct IndexerTestResult {
 pub struct IndexerService {
     repository: Arc<dyn IndexerRepository>,
     client: reqwest::Client,
+    search_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl IndexerService {
@@ -38,6 +39,7 @@ impl IndexerService {
         Self {
             repository,
             client: indexer_search::build_http_client(),
+            search_slots: Arc::new(tokio::sync::Semaphore::new(SEARCH_CONCURRENCY)),
         }
     }
 
@@ -266,17 +268,34 @@ impl IndexerService {
             return Ok(Vec::new());
         }
 
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(SEARCH_CONCURRENCY));
         let mut tasks = tokio::task::JoinSet::new();
         for indexer in matching {
-            let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
-                ServiceError::Internal(anyhow::anyhow!("search task limiter was closed"))
-            })?;
+            let semaphore = self.search_slots.clone();
+            let repository = self.repository.clone();
             let client = self.client.clone();
             let query = query.to_string();
             let offset = offset.unwrap_or(0);
             tasks.spawn(async move {
-                let _permit = permit;
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    return (indexer.name, Err("search limiter was closed".to_string()));
+                };
+                // Re-read settings after taking a permit so a disable, deletion or credential
+                // change stops queued outbound work that was selected earlier.
+                match repository.get(indexer.id).await {
+                    Ok(Some(current)) if current.enable && current.version == indexer.version => {}
+                    Ok(_) => {
+                        return (
+                            indexer.name,
+                            Err("indexer changed before the request was sent".to_string()),
+                        );
+                    }
+                    Err(_) => {
+                        return (
+                            indexer.name,
+                            Err("could not reload indexer settings".to_string()),
+                        );
+                    }
+                }
                 let result =
                     indexer_search::search_indexer(&client, &indexer, &query, limit, offset).await;
                 (indexer.name, result)
@@ -300,6 +319,11 @@ impl IndexerService {
                     tracing::warn!(%error, "an indexer search task failed");
                     failures.push("an indexer search task failed".to_string());
                 }
+            }
+            if results.len() >= MAX_AGGREGATE_RESULTS {
+                results.truncate(MAX_AGGREGATE_RESULTS);
+                tasks.abort_all();
+                break;
             }
         }
 
@@ -337,6 +361,7 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
 
 const MASKED_SECRET: &str = "********";
 const SEARCH_CONCURRENCY: usize = 4;
+const MAX_AGGREGATE_RESULTS: usize = 5000;
 
 struct ResolvedFields {
     name: String,

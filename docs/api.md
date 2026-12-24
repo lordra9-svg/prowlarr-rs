@@ -14,4 +14,4 @@ Implemented:
 - `GET /api/v1/indexer/{id}`, `PUT /api/v1/indexer/{id}`, `DELETE /api/v1/indexer/{id}`
 - `GET /api/v1/indexer/schema`
 - `POST /api/v1/indexer/test` (validates configuration and checks remote caps for Newznab/Torznab; Cardigann validation reports `tested: false` until definitions are supported; changing a saved indexer's base URL requires an explicit API key)
-- `GET /api/v1/search?query=...&indexerIds=1,2&limit=100&offset=0` (fetches and parses Newznab/Torznab RSS results; partial results on one-indexer failure, 502 when all selected enabled indexers fail)
+- `GET /api/v1/search?query=...&indexerIds=1,2&limit=100&offset=0` (fetches and parses Newznab/Torznab RSS results; partial results on one-indexer failure, 502 when all selected enabled indexers fail; shared four-request concurrency, 5,000-release aggregate cap, queued requests revalidate the saved indexer after acquiring a slot)
