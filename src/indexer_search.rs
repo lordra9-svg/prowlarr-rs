@@ -4,6 +4,7 @@
 //! network. The async helpers add the HTTP request and bounded response handling.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -13,6 +14,38 @@ use crate::models::{Indexer, Release};
 pub const MAX_SEARCH_LIMIT: u32 = 1000;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RESULTS: usize = 5000;
+const MAX_REDIRECTS: usize = 5;
+
+/// Build the shared HTTP client for indexer traffic.
+///
+/// Redirects are limited to the same scheme, host and port so query-string credentials cannot
+/// be forwarded to another origin; automatic Referer headers are disabled for the same reason.
+pub fn build_http_client() -> reqwest::Client {
+    let user_agent = format!("prowlarr-rs/{}", env!("CARGO_PKG_VERSION"));
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(user_agent)
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                return attempt.error("too many redirects");
+            }
+            let Some(previous) = attempt.previous().last() else {
+                return attempt.follow();
+            };
+            let next = attempt.url();
+            let same_origin = previous.scheme() == next.scheme()
+                && previous.host_str() == next.host_str()
+                && previous.port_or_known_default() == next.port_or_known_default();
+            if same_origin && matches!(next.scheme(), "http" | "https") {
+                attempt.follow()
+            } else {
+                attempt.error("redirect to a different origin is not allowed")
+            }
+        }))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 pub fn build_search_url(
     indexer: &Indexer,
@@ -105,15 +138,19 @@ async fn fetch_xml(client: &reqwest::Client, url: &str) -> Result<String, String
         return Err(format!("indexer returned HTTP {}", status.as_u16()));
     }
 
-    let bytes = response.bytes().await.map_err(request_error)?;
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(format!(
-            "indexer response exceeds {} bytes",
-            MAX_RESPONSE_BYTES
-        ));
+    let mut response = response;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "indexer response exceeds {} bytes",
+                MAX_RESPONSE_BYTES
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
     }
 
-    String::from_utf8(bytes.to_vec()).map_err(|_| "indexer response is not valid UTF-8".to_string())
+    String::from_utf8(bytes).map_err(|_| "indexer response is not valid UTF-8".to_string())
 }
 
 fn request_error(error: reqwest::Error) -> String {
@@ -130,39 +167,60 @@ fn request_error(error: reqwest::Error) -> String {
 
 pub fn parse_caps(xml: &str) -> Result<(), String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut found_caps = false;
+    let mut depth = 0usize;
+    let mut root: Option<String> = None;
 
     loop {
         match reader
             .read_event()
-            .map_err(|error| format!("invalid XML response: {error}"))?
+            .map_err(|_| "invalid XML response".to_string())?
         {
-            Event::Start(element) | Event::Empty(element) => {
+            Event::Start(element) => {
                 let name = local_name(&element);
                 if name == "error" {
                     return Err(error_element_message(&element));
                 }
-                if name == "caps" {
-                    found_caps = true;
+                if root.is_none() {
+                    root = Some(name);
                 }
+                depth += 1;
+            }
+            Event::Empty(element) => {
+                let name = local_name(&element);
+                if name == "error" {
+                    return Err(error_element_message(&element));
+                }
+                if root.is_none() {
+                    root = Some(name);
+                }
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return Err("invalid XML response".to_string());
+                }
+                depth -= 1;
             }
             Event::Eof => break,
             _ => {}
         }
     }
 
-    if found_caps {
-        Ok(())
-    } else {
-        Err("response did not contain an indexer capabilities document".to_string())
+    if depth != 0 {
+        return Err("invalid XML response: incomplete document".to_string());
     }
+    if root.as_deref() != Some("caps") {
+        return Err("response did not contain an indexer capabilities document".to_string());
+    }
+    Ok(())
 }
 
 pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
     let mut releases = Vec::new();
+    let mut depth = 0usize;
+    let mut root: Option<String> = None;
+    let mut found_rss = false;
+    let mut found_channel = false;
     let mut in_item = false;
     let mut builder = ItemBuilder::default();
     let mut current_field: Option<Field> = None;
@@ -171,19 +229,30 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
     loop {
         match reader
             .read_event()
-            .map_err(|error| format!("invalid XML response: {error}"))?
+            .map_err(|_| "invalid XML response".to_string())?
         {
             Event::Start(element) => {
                 let name = local_name(&element);
                 if name == "error" {
                     return Err(error_element_message(&element));
                 }
+                if root.is_none() {
+                    root = Some(name.clone());
+                }
+                if name == "rss" {
+                    found_rss = true;
+                }
+                if name == "channel" {
+                    found_channel = true;
+                }
+                depth += 1;
+
                 if name == "item" {
                     builder = ItemBuilder::default();
                     current_field = None;
                     field_text.clear();
                     in_item = true;
-                } else if in_item && is_item_element(&element) {
+                } else if in_item && is_item_element(&name) {
                     handle_item_element(
                         &element,
                         &name,
@@ -198,7 +267,16 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 if name == "error" {
                     return Err(error_element_message(&element));
                 }
-                if in_item && is_item_element(&element) {
+                if root.is_none() {
+                    root = Some(name.clone());
+                }
+                if name == "rss" {
+                    found_rss = true;
+                }
+                if name == "channel" {
+                    found_channel = true;
+                }
+                if in_item && matches!(name.as_str(), "enclosure" | "attr") {
                     handle_item_element(
                         &element,
                         &name,
@@ -210,9 +288,9 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
             }
             Event::Text(text) => {
                 if in_item && current_field.is_some() {
-                    let value = text
-                        .unescape()
-                        .map_err(|error| format!("invalid XML text: {error}"))?;
+                    let raw = text.decode().map_err(|_| "invalid XML text".to_string())?;
+                    let value = quick_xml::escape::unescape(&raw)
+                        .map_err(|_| "invalid XML text".to_string())?;
                     field_text.push_str(&value);
                 }
             }
@@ -221,7 +299,22 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                     field_text.push_str(&String::from_utf8_lossy(&data.into_inner()));
                 }
             }
+            Event::GeneralRef(reference) => {
+                if in_item && current_field.is_some() {
+                    let raw = reference
+                        .decode()
+                        .map_err(|_| "invalid XML entity".to_string())?;
+                    let entity = format!("&{raw};");
+                    let resolved = quick_xml::escape::unescape(&entity)
+                        .map_err(|_| "invalid XML entity".to_string())?;
+                    field_text.push_str(&resolved);
+                }
+            }
             Event::End(element) => {
+                if depth == 0 {
+                    return Err("invalid XML response".to_string());
+                }
+                depth -= 1;
                 let name = String::from_utf8_lossy(element.name().local_name().as_ref())
                     .to_ascii_lowercase();
                 if name == "item" {
@@ -245,13 +338,19 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
         }
     }
 
+    if depth != 0 {
+        return Err("invalid XML response: incomplete document".to_string());
+    }
+    if root.as_deref() != Some("rss") || !found_rss || !found_channel {
+        return Err("response did not contain an RSS feed".to_string());
+    }
+
     Ok(releases)
 }
 
-fn is_item_element(element: &BytesStart<'_>) -> bool {
-    let name = local_name(element);
+fn is_item_element(name: &str) -> bool {
     matches!(
-        name.as_str(),
+        name,
         "title" | "guid" | "link" | "comments" | "pubdate" | "enclosure" | "attr" | "category"
     )
 }
@@ -298,11 +397,11 @@ fn local_name(element: &BytesStart<'_>) -> String {
 fn attributes(element: &BytesStart<'_>) -> Result<BTreeMap<String, String>, String> {
     let mut result = BTreeMap::new();
     for attribute in element.attributes() {
-        let attribute = attribute.map_err(|error| format!("invalid XML attribute: {error}"))?;
+        let attribute = attribute.map_err(|_| "invalid XML attribute".to_string())?;
         let key = String::from_utf8_lossy(attribute.key.local_name().as_ref()).to_ascii_lowercase();
         let value = attribute
-            .unescape_value()
-            .map_err(|error| format!("invalid XML attribute value: {error}"))?
+            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+            .map_err(|_| "invalid XML attribute value".to_string())?
             .into_owned();
         result.insert(key, value);
     }
@@ -310,16 +409,17 @@ fn attributes(element: &BytesStart<'_>) -> Result<BTreeMap<String, String>, Stri
 }
 
 fn error_element_message(element: &BytesStart<'_>) -> String {
-    let attrs = attributes(element).unwrap_or_default();
-    let code = attrs.get("code").map(String::as_str).unwrap_or_default();
-    let description = attrs
-        .get("description")
-        .map(String::as_str)
-        .unwrap_or("indexer returned an error");
-    if code.is_empty() {
-        description.to_string()
-    } else {
-        format!("indexer error {code}: {description}")
+    let code = attributes(element)
+        .ok()
+        .and_then(|attrs| attrs.get("code").cloned())
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 10
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+        });
+    match code {
+        Some(code) => format!("indexer returned error {code}"),
+        None => "indexer returned an error".to_string(),
     }
 }
 
@@ -481,6 +581,7 @@ mod tests {
     fn indexer() -> Indexer {
         Indexer {
             id: 1,
+            version: 1,
             name: "Example".to_string(),
             implementation: "newznab".to_string(),
             protocol: "usenet".to_string(),
@@ -616,20 +717,43 @@ mod tests {
     }
 
     #[test]
-    fn reports_indexer_error_element() {
-        let xml = r#"<error code="100" description="Incorrect user credentials"/>"#;
+    fn preserves_whitespace_between_text_and_cdata() {
+        let xml = r#"<rss><channel><item><title>The <![CDATA[Matrix]]> 1999</title></item></channel></rss>"#;
+        let releases = parse_releases(&indexer(), xml).unwrap();
+        assert_eq!(releases[0].title, "The Matrix 1999");
+    }
+
+    #[test]
+    fn reports_sanitized_indexer_error_element() {
+        let xml = r#"<error code="100" description="Rejected apikey=secret-key from upstream"/>"#;
         let error = parse_releases(&indexer(), xml).unwrap_err();
-        assert_eq!(error, "indexer error 100: Incorrect user credentials");
+        assert_eq!(error, "indexer returned error 100");
+        assert!(!error.contains("secret-key"));
+
+        let dynamic = r#"<error code="not-a-code" description="secret-key"/>"#;
+        let error = parse_releases(&indexer(), dynamic).unwrap_err();
+        assert_eq!(error, "indexer returned an error");
+        assert!(!error.contains("secret-key"));
+    }
+
+    #[test]
+    fn rejects_non_rss_and_incomplete_xml() {
+        assert!(parse_releases(&indexer(), "<html><body>login</body></html>").is_err());
+        assert!(parse_releases(&indexer(), "<rss><channel>").is_err());
+        assert!(parse_releases(&indexer(), "<rss></rss>").is_err());
     }
 
     #[test]
     fn parses_caps_and_reports_errors() {
         assert!(parse_caps(r#"<caps><server title="Example"/></caps>"#).is_ok());
+        assert!(parse_caps(r#"<caps/>"#).is_ok());
         assert_eq!(
             parse_caps(r#"<error code="100" description="Bad key"/>"#).unwrap_err(),
-            "indexer error 100: Bad key"
+            "indexer returned error 100"
         );
         assert!(parse_caps("not xml").is_err());
         assert!(parse_caps("<rss/>").is_err());
+        assert!(parse_caps("<caps>").is_err());
+        assert!(parse_caps("<foo><caps/></foo>").is_err());
     }
 }

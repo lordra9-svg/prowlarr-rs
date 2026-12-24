@@ -190,7 +190,7 @@ async fn system_status_matches_prowlarr_v1_resource() {
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["databaseType"], "sqLite");
     assert_eq!(body["authentication"], "forms");
-    assert_eq!(body["migrationVersion"], 2);
+    assert_eq!(body["migrationVersion"], 3);
     assert_eq!(body["mode"], "console");
     assert_eq!(body["runtimeName"], "rust");
     assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
@@ -200,6 +200,25 @@ async fn system_status_matches_prowlarr_v1_resource() {
 #[tokio::test]
 async fn indexer_crud_masks_secrets_and_uses_validation_arrays() {
     let app = test_app().await;
+
+    let masked_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/indexer"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"Masked","implementation":"newznab","baseUrl":"https://indexer.example/api","apiKey":"********"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(masked_create.status(), StatusCode::BAD_REQUEST);
+    let masked_errors = response_json(masked_create).await;
+    assert!(masked_errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key; the masked value cannot be used"
+    }));
 
     let create_response = app
         .clone()
@@ -493,7 +512,7 @@ async fn indexer_test_checks_remote_caps_and_reports_failures() {
         error["errorMessage"]
             .as_str()
             .unwrap()
-            .contains("indexer error 100: Incorrect user credentials")
+            .contains("indexer returned error 100")
     }));
 }
 
@@ -597,6 +616,171 @@ async fn search_returns_bad_gateway_when_all_indexers_fail() {
     let empty = search(&app, "/api/v1/search?query=matrix").await;
     assert_eq!(empty.status(), StatusCode::OK);
     assert_eq!(response_json(empty).await, json!([]));
+}
+
+#[tokio::test]
+async fn search_treats_empty_success_as_partial_when_another_indexer_fails() {
+    let app = test_app().await;
+    let empty_url = start_mock(Router::new().route("/api", get(newznab_mock))).await;
+    let failing_url = start_mock(Router::new().route("/api", get(failing_mock))).await;
+    create_indexer(&app, "Empty Success", "newznab", &empty_url).await;
+    create_indexer(&app, "Failing", "newznab", &failing_url).await;
+
+    let response = search(&app, "/api/v1/search?query=no-such-movie").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response_json(response).await, json!([]));
+}
+
+#[tokio::test]
+async fn changing_indexer_destination_requires_explicit_api_key() {
+    let app = test_app().await;
+    let created = create_indexer(&app, "Destination", "newznab", "https://one.example/api").await;
+    let id = created["id"].as_i64().unwrap();
+
+    let masked_update = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/indexer/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"baseUrl":"https://two.example/api","apiKey":"********"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(masked_update.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(masked_update).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key again when changing the base URL"
+    }));
+
+    let omitted_update = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/indexer/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"baseUrl":"https://two.example/api"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(omitted_update.status(), StatusCode::BAD_REQUEST);
+
+    let explicit_update = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/indexer/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"baseUrl":"https://two.example/api","apiKey":"new-key"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(explicit_update.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        response_json(explicit_update).await["baseUrl"],
+        "https://two.example/api"
+    );
+}
+
+#[tokio::test]
+async fn stale_indexer_version_is_not_overwritten() {
+    use prowlarr_rs::repositories::sqlite::SqliteIndexerRepository;
+    use prowlarr_rs::repositories::{IndexerFields, IndexerRepository};
+
+    let pool = db::connect_memory().await.expect("in-memory database");
+    let repository: std::sync::Arc<dyn IndexerRepository> =
+        std::sync::Arc::new(SqliteIndexerRepository::new(pool));
+    let fields = |name: &str, enable: bool| IndexerFields {
+        name: name.to_string(),
+        implementation: "newznab".to_string(),
+        protocol: "usenet".to_string(),
+        base_url: "https://indexer.example/api".to_string(),
+        api_key: "key".to_string(),
+        categories: Vec::new(),
+        enable,
+        priority: 25,
+        app_profile_id: 1,
+    };
+    let created = repository
+        .create(
+            fields("Initial", true),
+            "now".to_string(),
+            "now".to_string(),
+            "now".to_string(),
+        )
+        .await
+        .unwrap();
+    let updated = repository
+        .update(
+            created.id,
+            fields("Disabled", false),
+            created.version,
+            "later".to_string(),
+        )
+        .await
+        .unwrap()
+        .expect("first update succeeds");
+    assert_eq!(updated.version, created.version + 1);
+    assert!(!updated.enable);
+
+    let stale = repository
+        .update(
+            created.id,
+            fields("Stale", true),
+            created.version,
+            "stale".to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(stale.is_none());
+    let current = repository.get(created.id).await.unwrap().unwrap();
+    assert!(!current.enable);
+    assert_eq!(current.name, "Disabled");
+}
+
+#[tokio::test]
+async fn search_restricts_redirects_to_the_same_origin() {
+    let app = test_app().await;
+    let target_url = start_mock(Router::new().route("/api", get(newznab_mock))).await;
+    let hostile_url = start_mock(Router::new().route(
+        "/api",
+        get(move || {
+            let target = format!("{target_url}/api?t=search&q=matrix");
+            async move { (StatusCode::FOUND, [(header::LOCATION, target)], "").into_response() }
+        }),
+    ))
+    .await;
+    create_indexer(&app, "Redirecting", "newznab", &hostile_url).await;
+
+    let response = search(&app, "/api/v1/search?query=matrix").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn search_rejects_oversized_responses_before_buffering_all() {
+    async fn oversized_mock() -> Response {
+        let body = vec![b'x'; 16 * 1024 * 1024 + 1];
+        (StatusCode::OK, body).into_response()
+    }
+
+    let app = test_app().await;
+    let oversized_url = start_mock(Router::new().route("/api", get(oversized_mock))).await;
+    create_indexer(&app, "Oversized", "newznab", &oversized_url).await;
+
+    let response = search(&app, "/api/v1/search?query=matrix").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let body = response_json(response).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("indexer response exceeds")
+    );
 }
 
 #[tokio::test]

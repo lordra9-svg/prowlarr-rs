@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::Serialize;
 
@@ -36,13 +35,10 @@ pub struct IndexerService {
 
 impl IndexerService {
     pub fn new(repository: Arc<dyn IndexerRepository>) -> Self {
-        let user_agent = format!("prowlarr-rs/{}", env!("CARGO_PKG_VERSION"));
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(20))
-            .user_agent(user_agent)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self { repository, client }
+        Self {
+            repository,
+            client: indexer_search::build_http_client(),
+        }
     }
 
     pub async fn list(&self) -> Result<Vec<Indexer>, ServiceError> {
@@ -80,27 +76,59 @@ impl IndexerService {
         } else {
             Some(existing.protocol.clone())
         };
+        let destination = input
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .map(|value| value.trim_end_matches('/'))
+            .unwrap_or(existing.base_url.as_str())
+            .to_string();
+        let destination_changed = destination != existing.base_url;
+        let key_supplied = input
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty() && value != MASKED_SECRET);
         let api_key = match input.api_key {
             Some(value) if value.trim() == MASKED_SECRET => existing.api_key.clone(),
             Some(value) => value,
             None => existing.api_key.clone(),
         };
-        let fields = validate(ResolvedFields {
+        let resolved = ResolvedFields {
             name: input.name.unwrap_or(existing.name),
             implementation: input.implementation.unwrap_or(existing.implementation),
             protocol,
-            base_url: input.base_url.unwrap_or(existing.base_url),
+            base_url: destination,
             api_key,
             categories: input.categories.unwrap_or(existing.categories),
             enable: input.enable.unwrap_or(existing.enable),
             priority: input.priority.unwrap_or(existing.priority),
             app_profile_id: input.app_profile_id.unwrap_or(existing.app_profile_id),
-        })?;
-        match self.repository.update(id, fields, now_rfc3339()).await {
+        };
+        let fields = validate(resolved)?;
+        if destination_changed && !key_supplied {
+            return Err(ServiceError::Validation(vec![ValidationError::new(
+                "apiKey",
+                "Enter the API key again when changing the base URL",
+            )]));
+        }
+        match self
+            .repository
+            .update(id, fields, existing.version, now_rfc3339())
+            .await
+        {
             Ok(Some(indexer)) => Ok(indexer),
-            Ok(None) => Err(ServiceError::NotFound(format!(
-                "indexer {id} was not found"
-            ))),
+            Ok(None) => {
+                if self.repository.get(id).await?.is_some() {
+                    Err(ServiceError::Conflict(
+                        "indexer was changed by another request; reload and try again".to_string(),
+                    ))
+                } else {
+                    Err(ServiceError::NotFound(format!(
+                        "indexer {id} was not found"
+                    )))
+                }
+            }
             Err(RepositoryError::Conflict) => Err(duplicate_name_error()),
             Err(error) => Err(error.into()),
         }
@@ -124,6 +152,7 @@ impl IndexerService {
         let fields = validate_create(input)?;
         let indexer = Indexer {
             id: 0,
+            version: 0,
             name: fields.name.clone(),
             implementation: fields.implementation.clone(),
             protocol: fields.protocol.clone(),
@@ -237,27 +266,44 @@ impl IndexerService {
             return Ok(Vec::new());
         }
 
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(SEARCH_CONCURRENCY));
+        let mut tasks = tokio::task::JoinSet::new();
+        for indexer in matching {
+            let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
+                ServiceError::Internal(anyhow::anyhow!("search task limiter was closed"))
+            })?;
+            let client = self.client.clone();
+            let query = query.to_string();
+            let offset = offset.unwrap_or(0);
+            tasks.spawn(async move {
+                let _permit = permit;
+                let result =
+                    indexer_search::search_indexer(&client, &indexer, &query, limit, offset).await;
+                (indexer.name, result)
+            });
+        }
+
+        let mut successes = 0usize;
         let mut results = Vec::new();
         let mut failures = Vec::new();
-        for indexer in &matching {
-            match indexer_search::search_indexer(
-                &self.client,
-                indexer,
-                query,
-                limit,
-                offset.unwrap_or(0),
-            )
-            .await
-            {
-                Ok(mut releases) => results.append(&mut releases),
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok((_, Ok(mut releases))) => {
+                    successes += 1;
+                    results.append(&mut releases);
+                }
+                Ok((name, Err(error))) => {
+                    tracing::warn!(indexer = %name, %error, "indexer search failed");
+                    failures.push(format!("{name}: {error}"));
+                }
                 Err(error) => {
-                    tracing::warn!(indexer = %indexer.name, %error, "indexer search failed");
-                    failures.push(format!("{}: {error}", indexer.name));
+                    tracing::warn!(%error, "an indexer search task failed");
+                    failures.push("an indexer search task failed".to_string());
                 }
             }
         }
 
-        if results.is_empty() && !failures.is_empty() {
+        if successes == 0 && !failures.is_empty() {
             return Err(ServiceError::BadGateway(format!(
                 "search failed: {}",
                 failures.join("; ")
@@ -283,13 +329,14 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
     if resolved.api_key.trim() == MASKED_SECRET {
         return Err(ServiceError::Validation(vec![ValidationError::new(
             "apiKey",
-            "API key is required",
+            "Enter the API key; the masked value cannot be used",
         )]));
     }
     validate(resolved)
 }
 
 const MASKED_SECRET: &str = "********";
+const SEARCH_CONCURRENCY: usize = 4;
 
 struct ResolvedFields {
     name: String,

@@ -9,11 +9,10 @@ The public API targets Prowlarr's `/api/v1` base path. Implemented in this basel
 - First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`
 - `GET /api/v1/system/status` with the Servarr `SystemResource` shape
 - Indexer CRUD: `GET/POST /api/v1/indexer`, `GET/PUT/DELETE /api/v1/indexer/{id}`
-- `GET /api/v1/indexer/schema` and `POST /api/v1/indexer/test` (configuration validation)
+- `GET /api/v1/indexer/schema` and `POST /api/v1/indexer/test` (configuration validation + remote caps check)
 - `GET /api/v1/search` with query/indexer/limit/offset validation
 - Newznab/Torznab HTTP search transport with RSS/XML release parsing (size, categories, seeders/leechers, magnet links, publish date and download/info URLs)
 - Partial search results when one indexer fails; 502 when all selected indexers fail
-- Remote capabilities check for `POST /api/v1/indexer/test` (Newznab/Torznab)
 - SQLite storage with SQLx migrations, Argon2id passwords, hashed sessions, API-key auth
 
 Planned next:
@@ -40,6 +39,14 @@ Defaults: listen on `0.0.0.0:9696`, SQLite at `sqlite://data/prowlarr-rs.db?mode
 | `PROWLARR_RS_SECURE_COOKIES` | `false` |
 
 On a fresh database call `POST /api/v1/auth/setup` once to create the first admin.
+
+## Indexer URL and credential notes
+
+Newznab/Torznab API keys are sent as the `apikey` query parameter, as those protocols require.
+Use `https://` for remote indexers; plain `http://` is allowed for trusted local endpoints but
+sends the key unencrypted on the network. Indexer requests disable automatic `Referer` headers
+and only follow redirects to the same scheme, host and port. Changing an indexer's base URL
+requires supplying its API key again instead of reusing the masked/retained credential.
 
 ## Verify
 

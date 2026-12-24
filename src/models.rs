@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct Indexer {
     pub id: i64,
+    pub version: i64,
     pub name: String,
     pub implementation: String,
     pub protocol: String,
