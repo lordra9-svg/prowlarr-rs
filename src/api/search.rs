@@ -1,9 +1,9 @@
 use axum::Json;
 use axum::extract::{Query, State};
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::AppState;
+use crate::api::release_resource::ReleaseResource;
 use crate::error::ApiError;
 
 #[derive(Debug, Default, Deserialize)]
@@ -18,7 +18,7 @@ pub struct SearchQuery {
 pub async fn search(
     State(state): State<AppState>,
     Query(query): Query<SearchQuery>,
-) -> Result<Json<Vec<Value>>, ApiError> {
+) -> Result<Json<Vec<ReleaseResource>>, ApiError> {
     let results = state
         .indexers
         .search(
@@ -29,5 +29,7 @@ pub async fn search(
         )
         .await?;
 
-    Ok(Json(results))
+    Ok(Json(
+        results.into_iter().map(ReleaseResource::from).collect(),
+    ))
 }

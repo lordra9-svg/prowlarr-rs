@@ -18,6 +18,25 @@ pub struct Indexer {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Release {
+    pub guid: String,
+    pub title: String,
+    pub indexer_id: i64,
+    pub indexer: String,
+    pub size: i64,
+    pub download_url: Option<String>,
+    pub info_url: Option<String>,
+    pub comment_url: Option<String>,
+    pub publish_date: Option<String>,
+    pub protocol: String,
+    pub categories: Vec<i32>,
+    pub seeders: Option<i32>,
+    pub leechers: Option<i32>,
+    pub magnet_url: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemResource {

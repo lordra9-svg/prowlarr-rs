@@ -2,7 +2,7 @@ pub mod auth;
 pub mod indexers;
 
 pub use auth::{AuthService, AuthStatus, AuthUser};
-pub use indexers::IndexerService;
+pub use indexers::{IndexerService, IndexerTestResult};
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -48,6 +48,8 @@ pub enum ServiceError {
     Conflict(String),
     #[error("not implemented: {0}")]
     NotImplemented(String),
+    #[error("bad gateway: {0}")]
+    BadGateway(String),
     #[error("unauthorized: {0}")]
     Unauthorized(String),
     #[error(transparent)]

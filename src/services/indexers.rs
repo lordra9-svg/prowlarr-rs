@@ -1,9 +1,11 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use serde_json::Value;
+use serde::Serialize;
 
 use super::{ServiceError, ValidationError, now_rfc3339};
-use crate::models::Indexer;
+use crate::indexer_search;
+use crate::models::{Indexer, Release};
 use crate::repositories::{IndexerFields, IndexerRepository, RepositoryError};
 
 #[derive(Debug, Clone, Default)]
@@ -19,13 +21,28 @@ pub struct IndexerInput {
     pub app_profile_id: Option<i64>,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerTestResult {
+    pub valid: bool,
+    pub tested: bool,
+    pub message: String,
+}
+
 pub struct IndexerService {
     repository: Arc<dyn IndexerRepository>,
+    client: reqwest::Client,
 }
 
 impl IndexerService {
     pub fn new(repository: Arc<dyn IndexerRepository>) -> Self {
-        Self { repository }
+        let user_agent = format!("prowlarr-rs/{}", env!("CARGO_PKG_VERSION"));
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .user_agent(user_agent)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self { repository, client }
     }
 
     pub async fn list(&self) -> Result<Vec<Indexer>, ServiceError> {
@@ -40,24 +57,7 @@ impl IndexerService {
     }
 
     pub async fn create(&self, input: IndexerInput) -> Result<Indexer, ServiceError> {
-        let resolved = ResolvedFields {
-            name: input.name.unwrap_or_default(),
-            implementation: input.implementation.unwrap_or_default(),
-            protocol: input.protocol,
-            base_url: input.base_url.unwrap_or_default(),
-            api_key: input.api_key.unwrap_or_default(),
-            categories: input.categories.unwrap_or_default(),
-            enable: input.enable.unwrap_or(true),
-            priority: input.priority.unwrap_or(25),
-            app_profile_id: input.app_profile_id.unwrap_or(1),
-        };
-        if resolved.api_key.trim() == MASKED_SECRET {
-            return Err(ServiceError::Validation(vec![ValidationError::new(
-                "apiKey",
-                "API key is required",
-            )]));
-        }
-        let fields = validate(resolved)?;
+        let fields = validate_create(input)?;
         let now = now_rfc3339();
         match self
             .repository
@@ -116,34 +116,61 @@ impl IndexerService {
         }
     }
 
-    /// Validate configuration without contacting the remote indexer yet.
-    pub fn validate_test(&self, input: IndexerInput) -> Result<(), ServiceError> {
-        let resolved = ResolvedFields {
-            name: input.name.unwrap_or_default(),
-            implementation: input.implementation.unwrap_or_default(),
-            protocol: input.protocol,
-            base_url: input.base_url.unwrap_or_default(),
-            api_key: input.api_key.unwrap_or_default(),
-            categories: input.categories.unwrap_or_default(),
-            enable: input.enable.unwrap_or(true),
-            priority: input.priority.unwrap_or(25),
-            app_profile_id: input.app_profile_id.unwrap_or(1),
+    /// Validate configuration and, for Newznab/Torznab, test the remote capabilities endpoint.
+    pub async fn test_config(
+        &self,
+        input: IndexerInput,
+    ) -> Result<IndexerTestResult, ServiceError> {
+        let fields = validate_create(input)?;
+        let indexer = Indexer {
+            id: 0,
+            name: fields.name.clone(),
+            implementation: fields.implementation.clone(),
+            protocol: fields.protocol.clone(),
+            base_url: fields.base_url.clone(),
+            api_key: fields.api_key.clone(),
+            categories: fields.categories.clone(),
+            enable: fields.enable,
+            priority: fields.priority,
+            app_profile_id: fields.app_profile_id,
+            added: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
         };
-        validate(resolved).map(|_| ())
+
+        if indexer.implementation == "cardigann" {
+            return Ok(IndexerTestResult {
+                valid: true,
+                tested: false,
+                message: "Configuration is valid; Cardigann definitions are not loaded yet."
+                    .to_string(),
+            });
+        }
+
+        match indexer_search::test_indexer_connection(&self.client, &indexer).await {
+            Ok(()) => Ok(IndexerTestResult {
+                valid: true,
+                tested: true,
+                message: "Connection successful".to_string(),
+            }),
+            Err(error) => Err(ServiceError::Validation(vec![ValidationError::new(
+                "baseUrl",
+                format!("Could not connect to indexer: {error}"),
+            )])),
+        }
     }
 
-    /// Return release results from the selected enabled indexers.
+    /// Search the selected enabled Newznab/Torznab indexers.
     ///
-    /// The HTTP transport and RSS/XML parsing are the next layer; for now a search with no
-    /// enabled matching indexers returns an empty result and a configured search reports that
-    /// transport is not implemented rather than silently dropping results.
+    /// Results from working indexers are returned even if another indexer fails. If every
+    /// selected indexer fails, the API returns 502 instead of hiding the failure as an empty list.
     pub async fn search(
         &self,
         query: Option<&str>,
         indexer_ids: Option<&str>,
         limit: Option<u32>,
         offset: Option<u32>,
-    ) -> Result<Vec<Value>, ServiceError> {
+    ) -> Result<Vec<Release>, ServiceError> {
         let mut errors = Vec::new();
         let query = query.unwrap_or_default().trim();
         if query.is_empty() {
@@ -210,10 +237,56 @@ impl IndexerService {
             return Ok(Vec::new());
         }
 
-        Err(ServiceError::NotImplemented(
-            "indexer search transport is not implemented yet".to_string(),
-        ))
+        let mut results = Vec::new();
+        let mut failures = Vec::new();
+        for indexer in &matching {
+            match indexer_search::search_indexer(
+                &self.client,
+                indexer,
+                query,
+                limit,
+                offset.unwrap_or(0),
+            )
+            .await
+            {
+                Ok(mut releases) => results.append(&mut releases),
+                Err(error) => {
+                    tracing::warn!(indexer = %indexer.name, %error, "indexer search failed");
+                    failures.push(format!("{}: {error}", indexer.name));
+                }
+            }
+        }
+
+        if results.is_empty() && !failures.is_empty() {
+            return Err(ServiceError::BadGateway(format!(
+                "search failed: {}",
+                failures.join("; ")
+            )));
+        }
+
+        Ok(results)
     }
+}
+
+fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
+    let resolved = ResolvedFields {
+        name: input.name.unwrap_or_default(),
+        implementation: input.implementation.unwrap_or_default(),
+        protocol: input.protocol,
+        base_url: input.base_url.unwrap_or_default(),
+        api_key: input.api_key.unwrap_or_default(),
+        categories: input.categories.unwrap_or_default(),
+        enable: input.enable.unwrap_or(true),
+        priority: input.priority.unwrap_or(25),
+        app_profile_id: input.app_profile_id.unwrap_or(1),
+    };
+    if resolved.api_key.trim() == MASKED_SECRET {
+        return Err(ServiceError::Validation(vec![ValidationError::new(
+            "apiKey",
+            "API key is required",
+        )]));
+    }
+    validate(resolved)
 }
 
 const MASKED_SECRET: &str = "********";

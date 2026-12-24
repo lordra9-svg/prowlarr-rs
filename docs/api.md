@@ -11,5 +11,5 @@ Implemented:
 - `GET /api/v1/indexer`, `POST /api/v1/indexer`
 - `GET /api/v1/indexer/{id}`, `PUT /api/v1/indexer/{id}`, `DELETE /api/v1/indexer/{id}`
 - `GET /api/v1/indexer/schema`
-- `POST /api/v1/indexer/test` (configuration validation; remote connectivity test planned)
-- `GET /api/v1/search` (validates query/indexer filters; returns `[]` with no matching enabled indexers; remote fetch planned)
+- `POST /api/v1/indexer/test` (validates configuration and checks remote caps for Newznab/Torznab; Cardigann validation reports `tested: false` until definitions are supported)
+- `GET /api/v1/search?query=...&indexerIds=1,2&limit=100&offset=0` (fetches and parses Newznab/Torznab RSS results; partial results on one-indexer failure, 502 when all selected enabled indexers fail)

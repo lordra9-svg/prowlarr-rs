@@ -1,13 +1,11 @@
-use axum::Json;
-use axum::extract::{Path, State};
-use axum::http::{StatusCode, header};
-use axum::response::{IntoResponse, Response};
-use serde_json::json;
-
 use crate::AppState;
 use crate::api::dto::IndexerInputDto;
 use crate::api::indexer_resource::{IndexerResource, implementation_schema};
 use crate::error::ApiError;
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
 
 pub async fn list(State(state): State<AppState>) -> Result<Json<Vec<IndexerResource>>, ApiError> {
     let indexers = state.indexers.list().await?;
@@ -66,13 +64,8 @@ pub async fn delete(
 pub async fn test_config(
     State(state): State<AppState>,
     Json(input): Json<IndexerInputDto>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    state.indexers.validate_test(input.into())?;
-    Ok(Json(json!({
-        "valid": true,
-        "tested": false,
-        "message": "Configuration is valid; network connectivity testing is not implemented yet."
-    })))
+) -> Result<Json<crate::services::IndexerTestResult>, ApiError> {
+    Ok(Json(state.indexers.test_config(input.into()).await?))
 }
 
 pub async fn schema() -> Json<serde_json::Value> {
