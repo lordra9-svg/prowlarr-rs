@@ -354,7 +354,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 let raw = text.decode().map_err(|_| "invalid XML text".to_string())?;
                 if stack.is_empty() {
                     reject_text_outside_root(&raw)?;
-                } else if in_item && current_field.is_some() {
+                } else if in_item && stack.len() == 4 && current_field.is_some() {
                     let value = quick_xml::escape::unescape(&raw)
                         .map_err(|_| "invalid XML text".to_string())?;
                     field_text.push_str(&value);
@@ -364,7 +364,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 if stack.is_empty() {
                     return Err("invalid XML response: content outside document root".to_string());
                 }
-                if in_item && current_field.is_some() {
+                if in_item && stack.len() == 4 && current_field.is_some() {
                     let raw = data.into_inner();
                     field_text.push_str(&String::from_utf8_lossy(&raw));
                 }
@@ -373,7 +373,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 if stack.is_empty() {
                     return Err("invalid XML response: content outside document root".to_string());
                 }
-                if in_item && current_field.is_some() {
+                if in_item && stack.len() == 4 && current_field.is_some() {
                     let raw = reference
                         .decode()
                         .map_err(|_| "invalid XML entity".to_string())?;
@@ -848,6 +848,14 @@ mod tests {
         )
         .unwrap();
         assert!(sibling_item.is_empty());
+
+        let nested_field = parse_releases(
+            &indexer(),
+            "<rss><channel><item><title>A<item><title>B</title></item>C</title></item></channel></rss>",
+        )
+        .unwrap();
+        assert_eq!(nested_field.len(), 1);
+        assert_eq!(nested_field[0].title, "AC");
 
         let direct = parse_releases(
             &indexer(),
