@@ -260,7 +260,7 @@ fn reject_text_outside_root(text: &str) -> Result<(), String> {
 pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, String> {
     let mut reader = Reader::from_str(xml);
     let mut releases = Vec::new();
-    let mut depth = 0usize;
+    let mut stack: Vec<String> = Vec::new();
     let mut root: Option<String> = None;
     let mut root_closed = false;
     let mut found_rss = false;
@@ -283,26 +283,29 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 if name == "error" {
                     return Err(error_element_message(&element));
                 }
-                if depth == 0 && root.is_some() {
-                    return Err("invalid XML response: multiple root elements".to_string());
-                }
-                if root.is_none() {
+                if stack.is_empty() {
+                    if root.is_some() {
+                        return Err("invalid XML response: multiple root elements".to_string());
+                    }
                     root = Some(name.clone());
                 }
-                if name == "rss" {
+                let in_rss = stack.as_slice() == ["rss"];
+                let in_channel = stack.as_slice() == ["rss", "channel"];
+                let in_item_element = stack.as_slice() == ["rss", "channel", "item"];
+
+                if name == "rss" && stack.is_empty() {
                     found_rss = true;
                 }
-                if name == "channel" && depth == 1 {
+                if name == "channel" && in_rss {
                     found_channel = true;
                 }
-                depth += 1;
 
-                if name == "item" && depth == 3 {
+                if name == "item" && in_channel {
                     builder = ItemBuilder::default();
                     current_field = None;
                     field_text.clear();
                     in_item = true;
-                } else if in_item && depth == 4 && is_item_element(&name) {
+                } else if in_item && in_item_element && is_item_element(&name) {
                     handle_item_element(
                         &element,
                         &name,
@@ -311,6 +314,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                         &mut field_text,
                     )?;
                 }
+                stack.push(name);
             }
             Event::Empty(element) => {
                 if root_closed {
@@ -320,20 +324,23 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 if name == "error" {
                     return Err(error_element_message(&element));
                 }
-                if depth == 0 {
+                if stack.is_empty() {
                     if root.is_some() {
                         return Err("invalid XML response: multiple root elements".to_string());
                     }
                     root = Some(name.clone());
                     root_closed = true;
                 }
-                if name == "rss" {
+                let in_rss = stack.as_slice() == ["rss"];
+                let in_item_element = stack.as_slice() == ["rss", "channel", "item"];
+
+                if name == "rss" && stack.is_empty() {
                     found_rss = true;
                 }
-                if name == "channel" && depth == 1 {
+                if name == "channel" && in_rss {
                     found_channel = true;
                 }
-                if in_item && depth == 3 && matches!(name.as_str(), "enclosure" | "attr") {
+                if in_item && in_item_element && matches!(name.as_str(), "enclosure" | "attr") {
                     handle_item_element(
                         &element,
                         &name,
@@ -345,7 +352,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
             }
             Event::Text(text) => {
                 let raw = text.decode().map_err(|_| "invalid XML text".to_string())?;
-                if depth == 0 {
+                if stack.is_empty() {
                     reject_text_outside_root(&raw)?;
                 } else if in_item && current_field.is_some() {
                     let value = quick_xml::escape::unescape(&raw)
@@ -354,7 +361,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 }
             }
             Event::CData(data) => {
-                if depth == 0 {
+                if stack.is_empty() {
                     return Err("invalid XML response: content outside document root".to_string());
                 }
                 if in_item && current_field.is_some() {
@@ -363,7 +370,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 }
             }
             Event::GeneralRef(reference) => {
-                if depth == 0 {
+                if stack.is_empty() {
                     return Err("invalid XML response: content outside document root".to_string());
                 }
                 if in_item && current_field.is_some() {
@@ -377,16 +384,22 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 }
             }
             Event::End(element) => {
-                if depth == 0 {
+                if stack.is_empty() {
                     return Err("invalid XML response".to_string());
-                }
-                depth -= 1;
-                if depth == 0 {
-                    root_closed = true;
                 }
                 let name = String::from_utf8_lossy(element.name().local_name().as_ref())
                     .to_ascii_lowercase();
-                if name == "item" && in_item && depth == 2 {
+                let closed = stack.pop();
+                if closed.as_deref() != Some(name.as_str()) {
+                    return Err("invalid XML response".to_string());
+                }
+                if stack.is_empty() {
+                    root_closed = true;
+                }
+                let in_channel = stack.as_slice() == ["rss", "channel"];
+                let in_item_element = stack.as_slice() == ["rss", "channel", "item"];
+
+                if name == "item" && in_item && in_channel {
                     if releases.len() < MAX_RESULTS
                         && let Some(release) = std::mem::take(&mut builder).build(indexer)
                     {
@@ -396,7 +409,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                     current_field = None;
                     field_text.clear();
                 } else if in_item
-                    && depth == 3
+                    && in_item_element
                     && let Some(field) = current_field
                     && field.tag() == name
                 {
@@ -410,7 +423,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
         }
     }
 
-    if depth != 0 || !root_closed {
+    if !stack.is_empty() || !root_closed {
         return Err("invalid XML response: incomplete document".to_string());
     }
     if root.as_deref() != Some("rss") || !found_rss || !found_channel {
@@ -828,6 +841,13 @@ mod tests {
         .unwrap();
         assert_eq!(nested_item.len(), 1);
         assert_eq!(nested_item[0].title, "Outer");
+
+        let sibling_item = parse_releases(
+            &indexer(),
+            "<rss><foo><item><title>Sibling</title></item></foo><channel/></rss>",
+        )
+        .unwrap();
+        assert!(sibling_item.is_empty());
 
         let direct = parse_releases(
             &indexer(),
