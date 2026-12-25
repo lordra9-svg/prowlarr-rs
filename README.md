@@ -53,6 +53,28 @@ existing indexers and clears their stored API keys. Re-enter the key and enable 
 before searching. Indexer requests share a four-worker limit across searches, and combined
 search responses are capped at 5,000 releases.
 
+## Upgrading and rolling back
+
+Database migrations are forward-only. Before deploying a new version, stop the server and take a
+protected backup, then verify it before starting the upgrade:
+
+```sh
+# With the server stopped (preferred consistent snapshot):
+sqlite3 data/prowlarr-rs.db ".backup 'data/prowlarr-rs.db.pre-upgrade'"
+sqlite3 data/prowlarr-rs.db.pre-upgrade "PRAGMA integrity_check;"
+chmod 600 data/prowlarr-rs.db.pre-upgrade
+```
+
+If `sqlite3` is unavailable, stop the server and copy `prowlarr-rs.db` together with any
+`-wal` and `-shm` files as one set.
+
+Migration `0004` disables existing indexers and clears their stored API keys; after upgrading,
+re-enter each key and enable the indexers you want to use. To roll back after migration `0004`
+commits, stop the new server, restore the pre-upgrade backup to `data/prowlarr-rs.db` (and remove
+any leftover `-wal`/`-shm` files), verify with `PRAGMA integrity_check;`, and start the old
+binary. The old binary will otherwise reject the newer `_sqlx_migrations` ledger. Never edit or
+delete migration rows in place, and do not restore an unverified backup.
+
 ## Verify
 
 ```bash

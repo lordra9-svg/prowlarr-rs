@@ -225,9 +225,9 @@ pub fn parse_caps(xml: &str) -> Result<(), String> {
                     reject_text_outside_root(&raw)?;
                 }
             }
-            Event::CData(data) => {
+            Event::CData(_) => {
                 if depth == 0 {
-                    reject_text_outside_root(&String::from_utf8_lossy(&data.into_inner()))?;
+                    return Err("invalid XML response: content outside document root".to_string());
                 }
             }
             Event::GeneralRef(_) => {
@@ -354,12 +354,12 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 }
             }
             Event::CData(data) => {
-                let raw = data.into_inner();
-                let content = String::from_utf8_lossy(&raw);
                 if depth == 0 {
-                    reject_text_outside_root(&content)?;
-                } else if in_item && current_field.is_some() {
-                    field_text.push_str(&content);
+                    return Err("invalid XML response: content outside document root".to_string());
+                }
+                if in_item && current_field.is_some() {
+                    let raw = data.into_inner();
+                    field_text.push_str(&String::from_utf8_lossy(&raw));
                 }
             }
             Event::GeneralRef(reference) => {
@@ -387,7 +387,9 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 let name = String::from_utf8_lossy(element.name().local_name().as_ref())
                     .to_ascii_lowercase();
                 if name == "item" {
-                    if let Some(release) = std::mem::take(&mut builder).build(indexer) {
+                    if releases.len() < MAX_RESULTS
+                        && let Some(release) = std::mem::take(&mut builder).build(indexer)
+                    {
                         releases.push(release);
                     }
                     in_item = false;
@@ -813,6 +815,8 @@ mod tests {
         assert!(parse_releases(&indexer(), "<rss><channel/></rss><p/>").is_err());
         assert!(parse_releases(&indexer(), "<rss><channel/></rss>text").is_err());
         assert!(parse_releases(&indexer(), "text<rss><channel/></rss>").is_err());
+        assert!(parse_releases(&indexer(), "<rss><channel/></rss><![CDATA[x]]>").is_err());
+        assert!(parse_releases(&indexer(), "<rss><channel/></rss><![CDATA[ ]]>").is_err());
     }
 
     #[test]
@@ -830,5 +834,7 @@ mod tests {
         assert!(parse_caps("<caps/><p>login</p>").is_err());
         assert!(parse_caps("<caps/>text").is_err());
         assert!(parse_caps("text<caps/>").is_err());
+        assert!(parse_caps("<caps/><![CDATA[x]]>").is_err());
+        assert!(parse_caps("<caps/><![CDATA[ ]]>").is_err());
     }
 }

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -178,6 +179,18 @@ impl IndexerService {
             });
         }
 
+        let _permit =
+            match tokio::time::timeout(SEARCH_SLOT_WAIT, self.search_slots.clone().acquire_owned())
+                .await
+            {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    return Err(ServiceError::BadGateway(
+                        "indexer service is busy; try again".to_string(),
+                    ));
+                }
+            };
+
         match indexer_search::test_indexer_connection(&self.client, &indexer).await {
             Ok(()) => Ok(IndexerTestResult {
                 valid: true,
@@ -276,9 +289,19 @@ impl IndexerService {
             let query = query.to_string();
             let offset = offset.unwrap_or(0);
             tasks.spawn(async move {
-                let Ok(_permit) = semaphore.acquire_owned().await else {
-                    return (indexer.name, Err("search limiter was closed".to_string()));
-                };
+                let _permit =
+                    match tokio::time::timeout(SEARCH_SLOT_WAIT, semaphore.acquire_owned()).await {
+                        Ok(Ok(permit)) => permit,
+                        Ok(Err(_)) => {
+                            return (indexer.name, Err("search limiter was closed".to_string()));
+                        }
+                        Err(_) => {
+                            return (
+                                indexer.name,
+                                Err("timed out waiting for a search slot".to_string()),
+                            );
+                        }
+                    };
                 // Re-read settings after taking a permit so a disable, deletion or credential
                 // change stops queued outbound work that was selected earlier.
                 match repository.get(indexer.id).await {
@@ -362,6 +385,7 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
 const MASKED_SECRET: &str = "********";
 const SEARCH_CONCURRENCY: usize = 4;
 const MAX_AGGREGATE_RESULTS: usize = 5000;
+const SEARCH_SLOT_WAIT: Duration = Duration::from_secs(30);
 
 struct ResolvedFields {
     name: String,
