@@ -5,11 +5,13 @@ session cookie or `X-Api-Key`.
 
 Implemented:
 
+- Newznab/Torznab API keys are query-string credentials (`apikey`), so `https://` is recommended for remote indexers; plain `http://` is intended only for trusted local endpoints. Redirects are restricted to the same origin and `Referer` headers are disabled.
+
 - `GET /health`
 - `GET /api/v1/auth/status`, `POST /api/v1/auth/setup`, `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`
 - `GET /api/v1/system/status`
 - `GET /api/v1/indexer`, `POST /api/v1/indexer`
 - `GET /api/v1/indexer/{id}`, `PUT /api/v1/indexer/{id}`, `DELETE /api/v1/indexer/{id}`
 - `GET /api/v1/indexer/schema`
-- `POST /api/v1/indexer/test` (configuration validation; remote connectivity test planned)
-- `GET /api/v1/search` (validates query/indexer filters; returns `[]` with no matching enabled indexers; remote fetch planned)
+- `POST /api/v1/indexer/test` (validates configuration and checks remote caps for Newznab/Torznab; Cardigann validation reports `tested: false` until definitions are supported; changing a saved indexer's base URL requires an explicit API key)
+- `GET /api/v1/search?query=...&indexerIds=1,2&limit=100&offset=0` (fetches and parses Newznab/Torznab RSS results; partial results on one-indexer failure, 502 when all selected enabled indexers fail; shared four-request concurrency, 5,000-release aggregate cap, queued requests revalidate the saved indexer after acquiring a slot)

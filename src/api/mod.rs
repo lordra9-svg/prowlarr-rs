@@ -2,6 +2,7 @@ pub mod auth;
 pub mod dto;
 pub mod indexer_resource;
 pub mod indexers;
+pub mod release_resource;
 pub mod search;
 pub mod system;
 

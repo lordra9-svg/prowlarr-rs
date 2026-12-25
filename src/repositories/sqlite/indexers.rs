@@ -20,7 +20,7 @@ impl SqliteIndexerRepository {
 impl IndexerRepository for SqliteIndexerRepository {
     async fn list(&self) -> Result<Vec<Indexer>, RepositoryError> {
         let rows = sqlx::query_as::<_, IndexerRow>(
-            "SELECT id, name, implementation, protocol, base_url, api_key, categories, enable,
+            "SELECT id, version, name, implementation, protocol, base_url, api_key, categories, enable,
                     priority, app_profile_id, added, created_at, updated_at
              FROM indexer ORDER BY name COLLATE NOCASE, id",
         )
@@ -33,7 +33,7 @@ impl IndexerRepository for SqliteIndexerRepository {
 
     async fn get(&self, id: i64) -> Result<Option<Indexer>, RepositoryError> {
         let row = sqlx::query_as::<_, IndexerRow>(
-            "SELECT id, name, implementation, protocol, base_url, api_key, categories, enable,
+            "SELECT id, version, name, implementation, protocol, base_url, api_key, categories, enable,
                     priority, app_profile_id, added, created_at, updated_at
              FROM indexer WHERE id = ?",
         )
@@ -59,7 +59,7 @@ impl IndexerRepository for SqliteIndexerRepository {
                 (name, implementation, protocol, base_url, api_key, categories, enable,
                  priority, app_profile_id, added, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-             RETURNING id, name, implementation, protocol, base_url, api_key, categories, enable,
+             RETURNING id, version, name, implementation, protocol, base_url, api_key, categories, enable,
                        priority, app_profile_id, added, created_at, updated_at",
         )
         .bind(fields.name)
@@ -85,6 +85,7 @@ impl IndexerRepository for SqliteIndexerRepository {
         &self,
         id: i64,
         fields: IndexerFields,
+        expected_version: i64,
         updated_at: String,
     ) -> Result<Option<Indexer>, RepositoryError> {
         let categories =
@@ -92,9 +93,10 @@ impl IndexerRepository for SqliteIndexerRepository {
         let row = sqlx::query_as::<_, IndexerRow>(
             "UPDATE indexer
              SET name = ?, implementation = ?, protocol = ?, base_url = ?, api_key = ?,
-                 categories = ?, enable = ?, priority = ?, app_profile_id = ?, updated_at = ?
-             WHERE id = ?
-             RETURNING id, name, implementation, protocol, base_url, api_key, categories, enable,
+                 categories = ?, enable = ?, priority = ?, app_profile_id = ?, updated_at = ?,
+                 version = version + 1
+             WHERE id = ? AND version = ?
+             RETURNING id, version, name, implementation, protocol, base_url, api_key, categories, enable,
                        priority, app_profile_id, added, created_at, updated_at",
         )
         .bind(fields.name)
@@ -108,6 +110,7 @@ impl IndexerRepository for SqliteIndexerRepository {
         .bind(fields.app_profile_id)
         .bind(updated_at)
         .bind(id)
+        .bind(expected_version)
         .fetch_optional(&self.pool)
         .await
         .map_err(map_sqlx)?;
