@@ -13,6 +13,7 @@ pub struct UserRow {
 #[derive(FromRow)]
 pub struct IndexerRow {
     pub id: i64,
+    pub version: i64,
     pub name: String,
     pub implementation: String,
     pub protocol: String,
@@ -31,6 +32,7 @@ impl From<IndexerRow> for Indexer {
     fn from(row: IndexerRow) -> Self {
         Self {
             id: row.id,
+            version: row.version,
             name: row.name,
             implementation: row.implementation,
             protocol: row.protocol,

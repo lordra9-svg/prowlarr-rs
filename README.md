@@ -9,14 +9,14 @@ The public API targets Prowlarr's `/api/v1` base path. Implemented in this basel
 - First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`
 - `GET /api/v1/system/status` with the Servarr `SystemResource` shape
 - Indexer CRUD: `GET/POST /api/v1/indexer`, `GET/PUT/DELETE /api/v1/indexer/{id}`
-- `GET /api/v1/indexer/schema` and `POST /api/v1/indexer/test` (configuration validation)
+- `GET /api/v1/indexer/schema` and `POST /api/v1/indexer/test` (configuration validation + remote caps check)
 - `GET /api/v1/search` with query/indexer/limit/offset validation
-- Indexer search URL builder for Newznab/Torznab/Cardigann endpoints
+- Newznab/Torznab HTTP search transport with RSS/XML release parsing (size, categories, seeders/leechers, magnet links, publish date and download/info URLs)
+- Partial search results when one indexer fails; 502 when all selected indexers fail
 - SQLite storage with SQLx migrations, Argon2id passwords, hashed sessions, API-key auth
 
 Planned next:
 
-- Newznab/Torznab HTTP search transport and RSS/XML release parsing
 - Cardigann definitions and definition updates
 - Application sync for Radarr/Sonarr/Lidarr/Readarr
 - Proxy and FlareSolverr support, health checks, indexer backoff
@@ -39,6 +39,49 @@ Defaults: listen on `0.0.0.0:9696`, SQLite at `sqlite://data/prowlarr-rs.db?mode
 | `PROWLARR_RS_SECURE_COOKIES` | `false` |
 
 On a fresh database call `POST /api/v1/auth/setup` once to create the first admin.
+
+## Indexer URL and credential notes
+
+Newznab/Torznab API keys are sent as the `apikey` query parameter, as those protocols require.
+Use `https://` for remote indexers; plain `http://` is allowed for trusted local endpoints but
+sends the key unencrypted on the network. Indexer requests disable automatic `Referer` headers
+and only follow redirects to the same scheme, host and port. Changing an indexer's base URL
+requires supplying its API key again instead of reusing the masked/retained credential.
+
+Upgrading from a build before outbound search existed runs migration `0004`, which disables
+existing indexers and clears their stored API keys. Re-enter the key and enable each indexer
+before searching. Indexer requests share a four-worker limit across searches, and combined
+search responses are capped at 5,000 releases.
+
+## Upgrading and rolling back
+
+Database migrations are forward-only. Before deploying a new version, stop the server and take a
+protected backup, then verify it before starting the upgrade:
+
+```sh
+# With the server stopped (preferred consistent snapshot):
+sqlite3 data/prowlarr-rs.db ".backup 'data/prowlarr-rs.db.pre-upgrade'"
+sqlite3 data/prowlarr-rs.db.pre-upgrade "PRAGMA integrity_check;"
+chmod 600 data/prowlarr-rs.db.pre-upgrade
+```
+
+If `sqlite3` is unavailable, stop the server and copy `prowlarr-rs.db` together with any
+`-wal` and `-shm` files as one set.
+
+Migration `0004` disables existing indexers and clears their stored API keys; after upgrading,
+re-enter each key and enable the indexers you want to use. To roll back after migration `0004`
+commits, stop the new server first, then restore the snapshot that matches how it was made:
+
+- **Standalone `.backup` file:** remove the current `data/prowlarr-rs.db`, `-wal` and `-shm`
+  sidecars, copy the verified backup into place as `data/prowlarr-rs.db`, and verify with
+  `PRAGMA integrity_check;`.
+- **Raw file-set backup (`db` + `-wal` + `-shm`):** remove the upgraded database's stale
+  `db`, `-wal` and `-shm` files *before* restoring the saved set, then copy the saved database
+  **and saved WAL** (and `-shm` if present) back together. Do not delete the restored WAL; it may
+  hold committed transactions. Verify with `PRAGMA integrity_check;`.
+
+Then start the old binary. The old binary otherwise rejects the newer `_sqlx_migrations` ledger.
+Never edit or delete migration rows in place, and do not restore an unverified backup.
 
 ## Verify
 

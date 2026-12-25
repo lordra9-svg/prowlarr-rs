@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use argon2::Argon2;
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
 use rand::RngCore;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -257,10 +256,8 @@ fn validate_password(password: &str) -> Result<(), ServiceError> {
 }
 
 fn hash_password(password: &str) -> Result<String, ServiceError> {
-    let salt = SaltString::generate(&mut OsRng);
-
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|hash| hash.to_string())
         .map_err(|error| ServiceError::Internal(anyhow::anyhow!(error.to_string())))
 }
@@ -303,4 +300,17 @@ fn now_rfc3339() -> String {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verifies_password_hashes_created_by_argon2_0_5() {
+        let hash = "$argon2id$v=19$m=19456,t=2,p=1$7ZjiRXNVm93Ku/dV+2cKBw$NOlQKKROTVvU0TluKMJGjVulFb0ISMhef55NJdM3vDA";
+        assert!(verify_password(hash, "correct horse"));
+        assert!(!verify_password(hash, "wrong password"));
+        assert!(!verify_password("not a phc string", "correct horse"));
+    }
 }
