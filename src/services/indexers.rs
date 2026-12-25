@@ -33,6 +33,7 @@ pub struct IndexerService {
     repository: Arc<dyn IndexerRepository>,
     client: reqwest::Client,
     search_slots: Arc<tokio::sync::Semaphore>,
+    test_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl IndexerService {
@@ -41,6 +42,7 @@ impl IndexerService {
             repository,
             client: indexer_search::build_http_client(),
             search_slots: Arc::new(tokio::sync::Semaphore::new(SEARCH_CONCURRENCY)),
+            test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
         }
     }
 
@@ -180,13 +182,13 @@ impl IndexerService {
         }
 
         let _permit =
-            match tokio::time::timeout(SEARCH_SLOT_WAIT, self.search_slots.clone().acquire_owned())
+            match tokio::time::timeout(SEARCH_SLOT_WAIT, self.test_slots.clone().acquire_owned())
                 .await
             {
                 Ok(Ok(permit)) => permit,
                 _ => {
                     return Err(ServiceError::BadGateway(
-                        "indexer service is busy; try again".to_string(),
+                        "indexer test service is busy; try again".to_string(),
                     ));
                 }
             };
@@ -384,6 +386,7 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
 
 const MASKED_SECRET: &str = "********";
 const SEARCH_CONCURRENCY: usize = 4;
+const TEST_CONCURRENCY: usize = 2;
 const MAX_AGGREGATE_RESULTS: usize = 5000;
 const SEARCH_SLOT_WAIT: Duration = Duration::from_secs(30);
 

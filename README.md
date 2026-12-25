@@ -70,10 +70,18 @@ If `sqlite3` is unavailable, stop the server and copy `prowlarr-rs.db` together 
 
 Migration `0004` disables existing indexers and clears their stored API keys; after upgrading,
 re-enter each key and enable the indexers you want to use. To roll back after migration `0004`
-commits, stop the new server, restore the pre-upgrade backup to `data/prowlarr-rs.db` (and remove
-any leftover `-wal`/`-shm` files), verify with `PRAGMA integrity_check;`, and start the old
-binary. The old binary will otherwise reject the newer `_sqlx_migrations` ledger. Never edit or
-delete migration rows in place, and do not restore an unverified backup.
+commits, stop the new server first, then restore the snapshot that matches how it was made:
+
+- **Standalone `.backup` file:** remove the current `data/prowlarr-rs.db`, `-wal` and `-shm`
+  sidecars, copy the verified backup into place as `data/prowlarr-rs.db`, and verify with
+  `PRAGMA integrity_check;`.
+- **Raw file-set backup (`db` + `-wal` + `-shm`):** remove the upgraded database's stale
+  `db`, `-wal` and `-shm` files *before* restoring the saved set, then copy the saved database
+  **and saved WAL** (and `-shm` if present) back together. Do not delete the restored WAL; it may
+  hold committed transactions. Verify with `PRAGMA integrity_check;`.
+
+Then start the old binary. The old binary otherwise rejects the newer `_sqlx_migrations` ledger.
+Never edit or delete migration rows in place, and do not restore an unverified backup.
 
 ## Verify
 

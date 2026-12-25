@@ -292,17 +292,17 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 if name == "rss" {
                     found_rss = true;
                 }
-                if name == "channel" {
+                if name == "channel" && depth == 1 {
                     found_channel = true;
                 }
                 depth += 1;
 
-                if name == "item" {
+                if name == "item" && depth == 3 {
                     builder = ItemBuilder::default();
                     current_field = None;
                     field_text.clear();
                     in_item = true;
-                } else if in_item && is_item_element(&name) {
+                } else if in_item && depth == 4 && is_item_element(&name) {
                     handle_item_element(
                         &element,
                         &name,
@@ -330,10 +330,10 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 if name == "rss" {
                     found_rss = true;
                 }
-                if name == "channel" {
+                if name == "channel" && depth == 1 {
                     found_channel = true;
                 }
-                if in_item && matches!(name.as_str(), "enclosure" | "attr") {
+                if in_item && depth == 3 && matches!(name.as_str(), "enclosure" | "attr") {
                     handle_item_element(
                         &element,
                         &name,
@@ -386,7 +386,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                 }
                 let name = String::from_utf8_lossy(element.name().local_name().as_ref())
                     .to_ascii_lowercase();
-                if name == "item" {
+                if name == "item" && in_item && depth == 2 {
                     if releases.len() < MAX_RESULTS
                         && let Some(release) = std::mem::take(&mut builder).build(indexer)
                     {
@@ -396,6 +396,7 @@ pub fn parse_releases(indexer: &Indexer, xml: &str) -> Result<Vec<Release>, Stri
                     current_field = None;
                     field_text.clear();
                 } else if in_item
+                    && depth == 3
                     && let Some(field) = current_field
                     && field.tag() == name
                 {
@@ -805,6 +806,36 @@ mod tests {
         let error = parse_releases(&indexer(), dynamic).unwrap_err();
         assert_eq!(error, "indexer returned an error");
         assert!(!error.contains("secret-key"));
+    }
+
+    #[test]
+    fn accepts_only_items_inside_a_direct_rss_channel() {
+        let nested_channel =
+            parse_releases(&indexer(), "<rss><foo><channel/></foo></rss>").unwrap_err();
+        assert!(nested_channel.contains("RSS feed"), "{nested_channel}");
+
+        let item_outside = parse_releases(
+            &indexer(),
+            "<rss><channel/><item><title>X</title></item></rss>",
+        )
+        .unwrap();
+        assert!(item_outside.is_empty());
+
+        let nested_item = parse_releases(
+            &indexer(),
+            "<rss><channel><item><title>Outer</title><item><title>Inner</title></item></item></channel></rss>",
+        )
+        .unwrap();
+        assert_eq!(nested_item.len(), 1);
+        assert_eq!(nested_item[0].title, "Outer");
+
+        let direct = parse_releases(
+            &indexer(),
+            "<rss><channel><item><title>Direct</title></item></channel></rss>",
+        )
+        .unwrap();
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].title, "Direct");
     }
 
     #[test]
