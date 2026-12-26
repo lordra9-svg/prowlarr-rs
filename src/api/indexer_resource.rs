@@ -1,5 +1,5 @@
 use serde::Serialize;
-use servarr_secret::MASKED_SECRET;
+pub use servarr_secret::MASKED_SECRET;
 
 use crate::models::Indexer;
 
