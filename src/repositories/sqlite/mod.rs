@@ -1,7 +1,9 @@
+mod applications;
 mod auth;
 mod indexers;
 mod rows;
 
+pub use applications::SqliteApplicationRepository;
 pub use auth::SqliteAuthRepository;
 pub use indexers::SqliteIndexerRepository;
 

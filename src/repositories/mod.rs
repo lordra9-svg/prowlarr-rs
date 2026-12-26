@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::models::Indexer;
+use crate::models::{Application, Indexer};
 
 pub mod auth;
 pub mod sqlite;
@@ -25,6 +25,39 @@ pub struct IndexerFields {
     pub enable: bool,
     pub priority: i32,
     pub app_profile_id: i64,
+}
+
+#[derive(Debug)]
+pub struct ApplicationFields {
+    pub name: String,
+    pub implementation: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub prowlarr_url: String,
+    pub sync_level: String,
+    pub sync_categories: Vec<i32>,
+    pub tags: Vec<i32>,
+}
+
+#[async_trait]
+pub trait ApplicationRepository: Send + Sync {
+    async fn list(&self) -> Result<Vec<Application>, RepositoryError>;
+    async fn get(&self, id: i64) -> Result<Option<Application>, RepositoryError>;
+    async fn create(
+        &self,
+        fields: ApplicationFields,
+        added: String,
+        created_at: String,
+        updated_at: String,
+    ) -> Result<Application, RepositoryError>;
+    async fn update(
+        &self,
+        id: i64,
+        fields: ApplicationFields,
+        expected_version: i64,
+        updated_at: String,
+    ) -> Result<Option<Application>, RepositoryError>;
+    async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
 }
 
 #[async_trait]

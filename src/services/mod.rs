@@ -1,6 +1,8 @@
+pub mod applications;
 pub mod auth;
 pub mod indexers;
 
+pub use applications::{ApplicationService, ApplicationTestResult};
 pub use auth::{AuthService, AuthStatus, AuthUser};
 pub use indexers::{IndexerService, IndexerTestResult};
 

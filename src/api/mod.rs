@@ -1,3 +1,5 @@
+pub mod application_resource;
+pub mod applications;
 pub mod auth;
 pub mod dto;
 pub mod indexer_resource;
@@ -31,6 +33,18 @@ pub fn protected_router() -> Router<AppState> {
             get(indexers::get)
                 .put(indexers::update)
                 .delete(indexers::delete),
+        )
+        .route(
+            "/applications",
+            get(applications::list).post(applications::create),
+        )
+        .route("/applications/test", post(applications::test_config))
+        .route("/applications/schema", get(applications::schema))
+        .route(
+            "/applications/{id}",
+            get(applications::get)
+                .put(applications::update)
+                .delete(applications::delete),
         )
         .route("/search", get(search::search))
 }
