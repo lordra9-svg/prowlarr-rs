@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
+use servarr_secret::is_masked_secret;
 
 use super::{ServiceError, ValidationError, now_rfc3339};
 use crate::indexer_search;
@@ -93,9 +94,9 @@ impl IndexerService {
             .api_key
             .as_deref()
             .map(str::trim)
-            .is_some_and(|value| !value.is_empty() && value != MASKED_SECRET);
+            .is_some_and(|value| !value.is_empty() && !is_masked_secret(value));
         let api_key = match input.api_key {
-            Some(value) if value.trim() == MASKED_SECRET => existing.api_key.clone(),
+            Some(value) if is_masked_secret(&value) => existing.api_key.clone(),
             Some(value) => value,
             None => existing.api_key.clone(),
         };
@@ -375,7 +376,7 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
         priority: input.priority.unwrap_or(25),
         app_profile_id: input.app_profile_id.unwrap_or(1),
     };
-    if resolved.api_key.trim() == MASKED_SECRET {
+    if is_masked_secret(&resolved.api_key) {
         return Err(ServiceError::Validation(vec![ValidationError::new(
             "apiKey",
             "Enter the API key; the masked value cannot be used",
@@ -384,7 +385,6 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
     validate(resolved)
 }
 
-const MASKED_SECRET: &str = "********";
 const SEARCH_CONCURRENCY: usize = 4;
 const TEST_CONCURRENCY: usize = 2;
 const MAX_AGGREGATE_RESULTS: usize = 5000;

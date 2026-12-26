@@ -1128,18 +1128,16 @@ name = "prowlarr-rs"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "argon2",
  "async-trait",
  "axum",
  "futures-util",
- "hex",
  "http-body-util",
  "quick-xml",
- "rand 0.8.8",
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.10.9",
+ "servarr-auth",
+ "servarr-secret",
  "sqlx",
  "thiserror",
  "time",
@@ -1490,6 +1488,24 @@ dependencies = [
  "ryu",
  "serde",
 ]
+
+[[package]]
+name = "servarr-auth"
+version = "0.1.0"
+source = "git+https://github.com/lordra9-svg/servarr-core-rs?rev=d5cfc48e62d8193076738f004628854faf05847d#d5cfc48e62d8193076738f004628854faf05847d"
+dependencies = [
+ "argon2",
+ "hex",
+ "rand 0.8.8",
+ "sha2 0.10.9",
+ "thiserror",
+ "time",
+]
+
+[[package]]
+name = "servarr-secret"
+version = "0.1.0"
+source = "git+https://github.com/lordra9-svg/servarr-core-rs?rev=d5cfc48e62d8193076738f004628854faf05847d#d5cfc48e62d8193076738f004628854faf05847d"
 
 [[package]]
 name = "sha1"
