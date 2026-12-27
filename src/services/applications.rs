@@ -182,9 +182,10 @@ impl ApplicationService {
                     )]));
                 }
                 let api_key = match input.api_key {
+                    Some(value) if value.trim().is_empty() => value,
                     Some(value) if is_masked_secret(value.trim()) => existing.api_key.clone(),
-                    Some(value) if !value.trim().is_empty() => value,
-                    _ => existing.api_key.clone(),
+                    Some(value) => value,
+                    None => existing.api_key.clone(),
                 };
                 ApplicationInput {
                     id: None,

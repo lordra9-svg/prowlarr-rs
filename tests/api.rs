@@ -1410,6 +1410,30 @@ async fn application_connection_test_reuses_saved_profile_fields() {
     assert_eq!(result["valid"], true);
     assert_eq!(result["tested"], true);
 
+    for blank_key in ["", "   "] {
+        let blank = app
+            .clone()
+            .oneshot(
+                authed(Request::post("/api/v1/applications/test"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": id,
+                            "apiKey": blank_key
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank.status(), StatusCode::BAD_REQUEST, "{blank_key:?}");
+        let blank_errors = response_json(blank).await;
+        assert!(blank_errors.as_array().unwrap().iter().any(|error| {
+            error["propertyName"] == "apiKey" && error["errorMessage"] == "API key is required"
+        }));
+    }
+
     let unsaved = app
         .clone()
         .oneshot(
