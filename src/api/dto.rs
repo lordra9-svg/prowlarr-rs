@@ -18,6 +18,7 @@ pub struct IndexerInputDto {
     pub enable: Option<bool>,
     pub priority: Option<i32>,
     pub app_profile_id: Option<i64>,
+    pub tags: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -113,6 +114,7 @@ impl From<IndexerInputDto> for IndexerInput {
             enable: input.enable,
             priority: input.priority,
             app_profile_id: input.app_profile_id,
+            tags: input.tags,
         }
     }
 }

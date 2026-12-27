@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 
+use std::sync::{Arc, Mutex};
+
 use axum::Router;
 use axum::body::Body;
-use axum::extract::Query;
+use axum::extract::{Path, Query, State};
 use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, put};
 use http_body_util::BodyExt;
 use prowlarr_rs::bootstrap;
 use prowlarr_rs::build_app;
@@ -60,8 +62,15 @@ fn authed(builder: axum::http::request::Builder) -> axum::http::request::Builder
 }
 
 async fn test_app() -> Router {
+    test_app_with_external_url(None).await
+}
+
+async fn test_app_with_external_url(external_url: Option<&str>) -> Router {
     let pool = db::connect_memory().await.expect("in-memory database");
-    build_app(bootstrap::sqlite_state(pool, Some(API_KEY.to_string()), false).await)
+    let state = bootstrap::sqlite_state(pool, Some(API_KEY.to_string()), false)
+        .await
+        .with_external_url(external_url.map(str::to_string));
+    build_app(state)
 }
 
 async fn response_json(response: Response) -> Value {
@@ -190,7 +199,7 @@ async fn system_status_matches_prowlarr_v1_resource() {
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["databaseType"], "sqLite");
     assert_eq!(body["authentication"], "forms");
-    assert_eq!(body["migrationVersion"], 5);
+    assert_eq!(body["migrationVersion"], 7);
     assert_eq!(body["mode"], "console");
     assert_eq!(body["runtimeName"], "rust");
     assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
@@ -705,6 +714,7 @@ async fn stale_indexer_version_is_not_overwritten() {
         enable,
         priority: 25,
         app_profile_id: 1,
+        tags: Vec::new(),
     };
     let created = repository
         .create(
@@ -1864,4 +1874,1585 @@ async fn stale_application_version_is_not_overwritten() {
         .expect("stored application");
     assert_eq!(stored.name, "Updated");
     assert_eq!(stored.sync_level, "fullSync");
+}
+
+#[derive(Clone)]
+struct SyncRemoteState {
+    inner: Arc<Mutex<SyncRemoteInner>>,
+}
+
+struct SyncRemoteInner {
+    indexers: Vec<Value>,
+    next_id: i64,
+    reject_next_create: bool,
+    fail_create_name: Option<String>,
+    force_retry_seen: bool,
+    writes: Vec<String>,
+}
+
+impl SyncRemoteState {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(SyncRemoteInner {
+                indexers: Vec::new(),
+                next_id: 41,
+                reject_next_create: false,
+                fail_create_name: None,
+                force_retry_seen: false,
+                writes: Vec::new(),
+            })),
+        }
+    }
+}
+
+fn check_remote_key(headers: &axum::http::HeaderMap) -> Option<Response> {
+    if headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        != Some("app-key")
+    {
+        return Some((StatusCode::UNAUTHORIZED, "unauthorized").into_response());
+    }
+    None
+}
+
+fn mask_indexer_api_key(mut indexer: Value) -> Value {
+    if let Some(fields) = indexer.get_mut("fields").and_then(Value::as_array_mut) {
+        for field in fields {
+            if field.get("name").and_then(Value::as_str) == Some("apiKey")
+                && let Some(object) = field.as_object_mut()
+            {
+                object.insert("value".to_string(), json!("********"));
+            }
+        }
+    }
+    indexer
+}
+
+async fn sync_remote_list(
+    State(state): State<SyncRemoteState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if let Some(response) = check_remote_key(&headers) {
+        return response;
+    }
+    let indexers = state.inner.lock().unwrap().indexers.clone();
+    axum::Json(indexers).into_response()
+}
+
+async fn sync_remote_create(
+    State(state): State<SyncRemoteState>,
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Some(response) = check_remote_key(&headers) {
+        return response;
+    }
+    let mut inner = state.inner.lock().unwrap();
+    if inner.fail_create_name.as_deref() == body.get("name").and_then(Value::as_str) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "create failed").into_response();
+    }
+    let forced = params.get("forceSave").map(String::as_str) == Some("true");
+    if inner.reject_next_create && !forced {
+        inner.reject_next_create = false;
+        return (StatusCode::BAD_REQUEST, "force save required").into_response();
+    }
+    if forced {
+        inner.force_retry_seen = true;
+    }
+    let id = inner.next_id;
+    inner.next_id += 1;
+    let mut response_body = body.clone();
+    response_body["id"] = json!(id);
+    let mut stored = mask_indexer_api_key(body);
+    stored["id"] = json!(id);
+    inner.indexers.push(stored);
+    inner.writes.push(format!("POST {id}"));
+    (StatusCode::CREATED, axum::Json(response_body)).into_response()
+}
+
+async fn sync_remote_update(
+    State(state): State<SyncRemoteState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Some(response) = check_remote_key(&headers) {
+        return response;
+    }
+    let mut inner = state.inner.lock().unwrap();
+    let forced = params.get("forceSave").map(String::as_str) == Some("true");
+    if forced {
+        inner.force_retry_seen = true;
+    }
+    let Some(existing) = inner
+        .indexers
+        .iter_mut()
+        .find(|indexer| indexer["id"].as_i64() == Some(id))
+    else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    };
+    let mut stored = mask_indexer_api_key(body.clone());
+    stored["id"] = json!(id);
+    *existing = stored;
+    inner.writes.push(format!("PUT {id}"));
+    let mut response_body = body;
+    response_body["id"] = json!(id);
+    axum::Json(response_body).into_response()
+}
+
+async fn sync_remote_delete(
+    State(state): State<SyncRemoteState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<i64>,
+) -> Response {
+    if let Some(response) = check_remote_key(&headers) {
+        return response;
+    }
+    let mut inner = state.inner.lock().unwrap();
+    let before = inner.indexers.len();
+    inner
+        .indexers
+        .retain(|indexer| indexer["id"].as_i64() != Some(id));
+    if inner.indexers.len() == before {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    inner.writes.push(format!("DELETE {id}"));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn start_sync_remote() -> (String, SyncRemoteState) {
+    let state = SyncRemoteState::new();
+    let remote = Router::new()
+        .route(
+            "/api/v3/indexer",
+            get(sync_remote_list).post(sync_remote_create),
+        )
+        .route(
+            "/api/v3/indexer/{id}",
+            put(sync_remote_update).delete(sync_remote_delete),
+        )
+        .with_state(state.clone());
+    let base = start_mock_root(remote).await;
+    (base, state)
+}
+
+async fn create_full_indexer(app: &Router, body: Value) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/indexer"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response_json(response).await
+}
+
+async fn create_full_application(app: &Router, body: Value) -> Value {
+    let response = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response_json(response).await
+}
+
+async fn run_application_sync(app: &Router, body: Option<Value>) -> Response {
+    let builder = authed(Request::post("/api/v1/applications/sync"));
+    let builder = if body.is_some() {
+        builder.header(header::CONTENT_TYPE, "application/json")
+    } else {
+        builder
+    };
+    app.clone()
+        .oneshot(
+            builder
+                .body(
+                    body.map(|value| Body::from(value.to_string()))
+                        .unwrap_or_else(Body::empty),
+                )
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn newznab_proxy_serves_caps_search_and_requires_api_key() {
+    let app = test_app().await;
+    let upstream = start_mock(Router::new().route("/api", get(newznab_mock))).await;
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "Proxy Newznab",
+            "implementation": "newznab",
+            "baseUrl": upstream,
+            "apiKey": "secret-key",
+            "categories": [2000, 2040, 5000]
+        }),
+    )
+    .await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=caps&apikey=wrong"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert!(response_text(unauthorized).await.contains("code=\"100\""));
+
+    let caps = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=caps&apikey={API_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(caps.status(), StatusCode::OK);
+    assert_eq!(
+        caps.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/xml; charset=utf-8"
+    );
+    let caps_body = response_text(caps).await;
+    assert!(caps_body.contains("<category id=\"2000\" name=\"Movies\">"));
+    assert!(caps_body.contains("<subcat id=\"2040\""));
+
+    let alias = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/indexer/{id}/newznab?t=caps&apikey={API_KEY}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alias.status(), StatusCode::OK);
+
+    let search = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/{id}/api?t=search&q=matrix&cat=2000&limit=10&apikey={API_KEY}"
+                ))
+                .header(header::HOST, "prowlarr.test:9696")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.status(), StatusCode::OK);
+    let search_body = response_text(search).await;
+    assert!(search_body.contains("<rss version=\"2.0\""));
+    assert!(search_body.contains("<title>The Matrix &amp; Reloaded</title>"));
+    assert!(search_body.contains("newznab:attr name=\"category\" value=\"2040\""));
+    assert!(search_body.contains(&format!(
+        "http://prowlarr.test:9696/{id}/download?link=https%3A%2F%2Findexer.example%2Fnzb%2F1&amp;apikey={API_KEY}"
+    )));
+    assert!(!search_body.contains("\"https://indexer.example/nzb/1\""));
+
+    let header_auth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=caps"))
+                .header("x-api-key", API_KEY)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(header_auth.status(), StatusCode::OK);
+
+    let missing_t = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?apikey={API_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_t.status(), StatusCode::BAD_REQUEST);
+    assert!(response_text(missing_t).await.contains("code=\"200\""));
+
+    let bad_t = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=bogus&apikey={API_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_t.status(), StatusCode::BAD_REQUEST);
+    assert!(response_text(bad_t).await.contains("code=\"202\""));
+
+    let disable = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/indexer/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enable":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disable.status(), StatusCode::ACCEPTED);
+
+    let disabled = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=caps&apikey={API_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), StatusCode::GONE);
+    assert!(
+        response_text(disabled)
+            .await
+            .contains("Indexer is disabled")
+    );
+}
+
+async fn queryless_newznab_mock(Query(params): Query<HashMap<String, String>>) -> Response {
+    if params.get("t").map(String::as_str) == Some("search")
+        && !params.contains_key("q")
+        && params.get("cat").map(String::as_str) == Some("2040")
+    {
+        xml_response(StatusCode::OK, NEWZNAB_RSS)
+    } else {
+        (StatusCode::BAD_REQUEST, "unexpected queryless request").into_response()
+    }
+}
+
+#[tokio::test]
+async fn proxy_accepts_queryless_recent_feed_requests() {
+    let app = test_app().await;
+    let upstream = start_mock(Router::new().route("/api", get(queryless_newznab_mock))).await;
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "Recent Feed",
+            "implementation": "newznab",
+            "baseUrl": upstream,
+            "apiKey": "secret-key",
+            "categories": [2000, 2040]
+        }),
+    )
+    .await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/{id}/api?t=tvsearch&cat=2040&limit=25&apikey={API_KEY}"
+                ))
+                .header(header::HOST, "prowlarr.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_text(response).await;
+    assert!(body.contains("<title>The Matrix &amp; Reloaded</title>"));
+
+    let missing_query = authed(Request::get("/api/v1/search"))
+        .body(Body::empty())
+        .unwrap();
+    let interactive = app.clone().oneshot(missing_query).await.unwrap();
+    assert_eq!(interactive.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn proxy_uses_configured_external_url_prefix_for_download_links() {
+    let app = test_app_with_external_url(Some("https://public.example/prowlarr/")).await;
+    let upstream = start_mock(Router::new().route("/api", get(newznab_mock))).await;
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "Prefixed Proxy",
+            "implementation": "newznab",
+            "baseUrl": upstream,
+            "apiKey": "secret-key",
+            "categories": [2000]
+        }),
+    )
+    .await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=search&q=matrix&apikey={API_KEY}"))
+                .header(header::HOST, "internal-backend:9696")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_text(response).await;
+    assert!(body.contains(&format!(
+        "https://public.example/prowlarr/{id}/download?link="
+    )));
+    assert!(!body.contains("internal-backend"));
+}
+
+async fn response_text(response: Response) -> String {
+    String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .expect("response body")
+            .to_bytes()
+            .to_vec(),
+    )
+    .expect("utf8 body")
+}
+
+#[tokio::test]
+async fn application_sync_pushes_updates_removes_and_respects_tags() {
+    let (remote_base, remote) = start_sync_remote().await;
+    {
+        remote.inner.lock().unwrap().reject_next_create = true;
+    }
+    let app = test_app().await;
+    let indexer_a = create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB A",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-a.example/api",
+            "apiKey": "secret-a",
+            "categories": [5000, 2000, 2040],
+            "tags": [1],
+            "priority": 10
+        }),
+    )
+    .await;
+    let indexer_b = create_full_indexer(
+        &app,
+        json!({
+            "name": "Tor B",
+            "implementation": "torznab",
+            "baseUrl": "https://indexer-b.example/api",
+            "apiKey": "secret-b",
+            "categories": [5030, 5000],
+            "tags": [2],
+            "priority": 20
+        }),
+    )
+    .await;
+    let disabled = create_full_indexer(
+        &app,
+        json!({
+            "name": "Disabled C",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-c.example/api",
+            "apiKey": "secret-c",
+            "categories": [2000],
+            "enable": false
+        }),
+    )
+    .await;
+    let id_a = indexer_a["id"].as_i64().unwrap();
+    let id_b = indexer_b["id"].as_i64().unwrap();
+    assert_eq!(disabled["enable"], false);
+    assert_eq!(indexer_a["tags"], json!([1]));
+    assert_eq!(indexer_b["categories"], json!([5000, 5030]));
+
+    let application = create_full_application(
+        &app,
+        json!({
+            "name": "Radarr Sync",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync",
+            "syncCategories": [2000, 5000]
+        }),
+    )
+    .await;
+    let app_id = application["id"].as_i64().unwrap();
+
+    let first = run_application_sync(&app, Some(json!({"forceSync": false}))).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = response_json(first).await;
+    assert_eq!(first_body["failed"], 0);
+    assert_eq!(first_body["added"], 2);
+    assert_eq!(first_body["updated"], 0);
+    assert_eq!(first_body["skipped"], 1);
+    assert_eq!(first_body["applications"][0]["status"], "ok");
+    assert_eq!(first_body["applications"][0]["added"], 2);
+
+    {
+        let inner = remote.inner.lock().unwrap();
+        assert!(inner.force_retry_seen);
+        assert_eq!(inner.indexers.len(), 2);
+        let a = inner
+            .indexers
+            .iter()
+            .find(|indexer| indexer["name"] == "NZB A (Prowlarr)")
+            .expect("remote A");
+        assert_eq!(a["implementation"], "Newznab");
+        assert_eq!(a["configContract"], "NewznabSettings");
+        assert_eq!(a["priority"], 10);
+        assert_eq!(a["fields"][0]["name"], "baseUrl");
+        assert_eq!(
+            a["fields"][0]["value"],
+            format!("http://localhost:9696/{id_a}/")
+        );
+        let field = |indexer: &Value, name: &str| {
+            indexer["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|field| field["name"] == name)
+                .map(|field| field["value"].clone())
+                .unwrap()
+        };
+        assert_eq!(field(a, "apiPath"), json!("/api"));
+        assert_eq!(field(a, "categories"), json!([2000, 2040, 5000]));
+        let b = inner
+            .indexers
+            .iter()
+            .find(|indexer| indexer["name"] == "Tor B (Prowlarr)")
+            .expect("remote B");
+        assert_eq!(b["implementation"], "Torznab");
+        assert_eq!(field(b, "categories"), json!([5000, 5030]));
+        assert_eq!(
+            field(b, "baseUrl"),
+            json!(format!("http://localhost:9696/{id_b}/"))
+        );
+    }
+    let writes_after_first = remote.inner.lock().unwrap().writes.len();
+
+    let second = run_application_sync(&app, None).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let second_body = response_json(second).await;
+    assert_eq!(second_body["added"], 0);
+    assert_eq!(second_body["updated"], 0);
+    assert_eq!(second_body["removed"], 0);
+    assert_eq!(
+        remote.inner.lock().unwrap().writes.len(),
+        writes_after_first,
+        "unchanged sync must not rewrite remote indexers"
+    );
+
+    let priority_update = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/indexer/{id_a}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"priority":15}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(priority_update.status(), StatusCode::ACCEPTED);
+    let updated = run_application_sync(&app, None).await;
+    let updated_body = response_json(updated).await;
+    assert_eq!(updated_body["updated"], 1);
+    assert_eq!(updated_body["added"], 0);
+    assert_eq!(
+        remote
+            .inner
+            .lock()
+            .unwrap()
+            .indexers
+            .iter()
+            .find(|indexer| indexer["name"] == "NZB A (Prowlarr)")
+            .unwrap()["priority"],
+        15
+    );
+
+    let add_only = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syncLevel":"addOnly"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_only.status(), StatusCode::ACCEPTED);
+    let priority_again = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/indexer/{id_a}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"priority":17}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(priority_again.status(), StatusCode::ACCEPTED);
+    let add_only_sync = run_application_sync(&app, None).await;
+    let add_only_body = response_json(add_only_sync).await;
+    assert_eq!(add_only_body["updated"], 0);
+    assert_eq!(
+        remote
+            .inner
+            .lock()
+            .unwrap()
+            .indexers
+            .iter()
+            .find(|indexer| indexer["name"] == "NZB A (Prowlarr)")
+            .unwrap()["priority"],
+        15,
+        "addOnly applications do not update existing remote indexers"
+    );
+
+    let full_with_tags = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syncLevel":"fullSync","tags":[99]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_with_tags.status(), StatusCode::ACCEPTED);
+    let remove_all = run_application_sync(&app, Some(json!({"forceSync": true}))).await;
+    let remove_all_body = response_json(remove_all).await;
+    assert_eq!(remove_all_body["removed"], 2);
+    assert!(remote.inner.lock().unwrap().indexers.is_empty());
+
+    let tag_match = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"tags":[1]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tag_match.status(), StatusCode::ACCEPTED);
+    let tag_sync = run_application_sync(&app, None).await;
+    let tag_body = response_json(tag_sync).await;
+    assert_eq!(tag_body["added"], 1);
+    assert_eq!(tag_body["skipped"], 0);
+    let remainder = remote.inner.lock().unwrap().indexers.clone();
+    assert_eq!(remainder.len(), 1);
+    assert_eq!(remainder[0]["name"], "NZB A (Prowlarr)");
+    assert_eq!(remainder[0]["priority"], 17);
+
+    let add_only_again = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syncLevel":"addOnly"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_only_again.status(), StatusCode::ACCEPTED);
+    let delete_indexer = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!("/api/v1/indexer/{id_a}")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_indexer.status(), StatusCode::OK);
+    let add_only_deleted = run_application_sync(&app, None).await;
+    let add_only_deleted_body = response_json(add_only_deleted).await;
+    assert_eq!(add_only_deleted_body["removed"], 0);
+    assert_eq!(remote.inner.lock().unwrap().indexers.len(), 1);
+
+    let full_again = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syncLevel":"fullSync"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_again.status(), StatusCode::ACCEPTED);
+    let remove_deleted = run_application_sync(&app, None).await;
+    let remove_deleted_body = response_json(remove_deleted).await;
+    assert_eq!(remove_deleted_body["removed"], 1);
+    assert!(remote.inner.lock().unwrap().indexers.is_empty());
+}
+
+#[tokio::test]
+async fn application_sync_add_only_readds_missing_remote_indexer() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB Readd",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-readd.example/api",
+            "apiKey": "secret-readd",
+            "categories": [2000],
+            "priority": 10
+        }),
+    )
+    .await;
+    create_full_application(
+        &app,
+        json!({
+            "name": "Add Only Sonarr",
+            "implementation": "Sonarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "addOnly",
+            "syncCategories": [2000]
+        }),
+    )
+    .await;
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(response_json(first).await["added"], 1);
+    assert_eq!(remote.inner.lock().unwrap().indexers.len(), 1);
+
+    {
+        let mut inner = remote.inner.lock().unwrap();
+        inner.indexers.clear();
+        inner.writes.clear();
+    }
+
+    let second = run_application_sync(&app, None).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let body = response_json(second).await;
+    assert_eq!(body["added"], 1);
+    assert_eq!(body["updated"], 0);
+    let inner = remote.inner.lock().unwrap();
+    assert_eq!(inner.indexers.len(), 1);
+    assert_eq!(inner.indexers[0]["name"], "NZB Readd (Prowlarr)");
+    assert!(inner.writes.iter().any(|write| write.starts_with("POST ")));
+}
+
+#[tokio::test]
+async fn application_sync_preserves_progress_when_a_later_indexer_fails() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    for (name, base_url) in [
+        ("A First", "https://indexer-first.example/api"),
+        ("B Fails", "https://indexer-fails.example/api"),
+    ] {
+        create_full_indexer(
+            &app,
+            json!({
+                "name": name,
+                "implementation": "newznab",
+                "baseUrl": base_url,
+                "apiKey": "secret-key",
+                "categories": [2000],
+                "priority": 10
+            }),
+        )
+        .await;
+    }
+    create_full_application(
+        &app,
+        json!({
+            "name": "Partial Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+    remote.inner.lock().unwrap().fail_create_name = Some("B Fails (Prowlarr)".to_string());
+
+    let partial = run_application_sync(&app, None).await;
+    assert_eq!(partial.status(), StatusCode::OK);
+    let body = response_json(partial).await;
+    assert_eq!(body["failed"], 1);
+    assert_eq!(body["added"], 1);
+    assert_eq!(body["applications"][0]["status"], "failed");
+    assert_eq!(body["applications"][0]["added"], 1);
+    assert_eq!(body["applications"][0]["error"], "remote returned HTTP 500");
+    assert_eq!(remote.inner.lock().unwrap().indexers.len(), 1);
+
+    remote.inner.lock().unwrap().fail_create_name = None;
+    let resumed = run_application_sync(&app, None).await;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let body = response_json(resumed).await;
+    assert_eq!(body["failed"], 0);
+    assert_eq!(body["added"], 1);
+    assert_eq!(body["updated"], 0);
+    let inner = remote.inner.lock().unwrap();
+    assert_eq!(inner.indexers.len(), 2);
+    assert!(
+        inner
+            .indexers
+            .iter()
+            .any(|indexer| indexer["name"] == "A First (Prowlarr)")
+    );
+    assert!(
+        inner
+            .indexers
+            .iter()
+            .any(|indexer| indexer["name"] == "B Fails (Prowlarr)")
+    );
+}
+
+#[tokio::test]
+async fn application_sync_reconciles_mappings_after_remote_reset() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    for (name, base_url) in [
+        ("A First", "https://indexer-first.example/api"),
+        ("B Second", "https://indexer-second.example/api"),
+    ] {
+        create_full_indexer(
+            &app,
+            json!({
+                "name": name,
+                "implementation": "newznab",
+                "baseUrl": base_url,
+                "apiKey": "secret-key",
+                "categories": [2000],
+                "priority": 10
+            }),
+        )
+        .await;
+    }
+    create_full_application(
+        &app,
+        json!({
+            "name": "Reset Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(response_json(first).await["added"], 2);
+    assert_eq!(remote.inner.lock().unwrap().indexers.len(), 2);
+
+    {
+        let mut inner = remote.inner.lock().unwrap();
+        inner.indexers.clear();
+        inner.next_id = 41;
+        inner.writes.clear();
+    }
+
+    let after_reset = run_application_sync(&app, None).await;
+    assert_eq!(after_reset.status(), StatusCode::OK);
+    let body = response_json(after_reset).await;
+    assert_eq!(body["failed"], 0);
+    assert_eq!(body["added"], 2);
+    assert_eq!(body["updated"], 0);
+    assert_eq!(remote.inner.lock().unwrap().indexers.len(), 2);
+
+    let steady = run_application_sync(&app, None).await;
+    let body = response_json(steady).await;
+    assert_eq!(body["failed"], 0);
+    assert_eq!(body["added"], 0);
+    assert_eq!(body["updated"], 0);
+}
+
+fn unrelated_remote_indexer(id: i64) -> Value {
+    json!({
+        "id": id,
+        "name": "Unrelated Indexer",
+        "implementation": "Newznab",
+        "configContract": "NewznabSettings",
+        "enableRss": true,
+        "enableAutomaticSearch": true,
+        "enableInteractiveSearch": true,
+        "priority": 5,
+        "tags": [],
+        "fields": [
+            {"order": 0, "name": "baseUrl", "value": "https://unrelated.example/api"},
+            {"order": 1, "name": "apiPath", "value": "/api"},
+            {"order": 2, "name": "apiKey", "value": "********"},
+            {"order": 3, "name": "categories", "value": [5000]}
+        ]
+    })
+}
+
+#[tokio::test]
+async fn application_sync_does_not_reuse_mappings_on_a_new_destination() {
+    let (remote_a, remote_a_state) = start_sync_remote().await;
+    let (remote_b, remote_b_state) = start_sync_remote().await;
+    {
+        let mut inner = remote_b_state.inner.lock().unwrap();
+        inner.indexers.push(unrelated_remote_indexer(41));
+        inner.next_id = 42;
+    }
+    let app = test_app().await;
+    create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB Move",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-move.example/api",
+            "apiKey": "secret-key",
+            "categories": [2000],
+            "priority": 10
+        }),
+    )
+    .await;
+    let application = create_full_application(
+        &app,
+        json!({
+            "name": "Move Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_a,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+    let app_id = application["id"].as_i64().unwrap();
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(response_json(first).await["added"], 1);
+    assert_eq!(remote_a_state.inner.lock().unwrap().indexers.len(), 1);
+
+    let move_app = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(format!(
+                    r#"{{"baseUrl":"{remote_b}","apiKey":"app-key"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(move_app.status(), StatusCode::ACCEPTED);
+
+    let second = run_application_sync(&app, None).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let body = response_json(second).await;
+    assert_eq!(body["failed"], 0);
+    assert_eq!(body["added"], 1);
+    assert_eq!(body["updated"], 0);
+    assert_eq!(body["removed"], 0);
+    let inner = remote_b_state.inner.lock().unwrap();
+    assert_eq!(inner.indexers.len(), 2);
+    let unrelated = inner
+        .indexers
+        .iter()
+        .find(|indexer| indexer["id"] == 41)
+        .expect("unrelated indexer preserved");
+    assert_eq!(unrelated["name"], "Unrelated Indexer");
+    assert_eq!(
+        unrelated["fields"][0]["value"],
+        "https://unrelated.example/api"
+    );
+    let created = inner
+        .indexers
+        .iter()
+        .find(|indexer| indexer["name"] == "NZB Move (Prowlarr)")
+        .expect("indexer created on new destination");
+    assert_eq!(created["id"], 42);
+}
+
+#[tokio::test]
+async fn application_sync_updates_remote_when_prowlarr_url_changes() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB Rebase",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-rebase.example/api",
+            "apiKey": "secret-key",
+            "categories": [2000],
+            "priority": 10
+        }),
+    )
+    .await;
+    let indexer_id = indexer["id"].as_i64().unwrap();
+    let application = create_full_application(
+        &app,
+        json!({
+            "name": "Rebase Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+    let app_id = application["id"].as_i64().unwrap();
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(response_json(first).await["added"], 1);
+    {
+        let inner = remote.inner.lock().unwrap();
+        assert_eq!(inner.indexers.len(), 1);
+        assert_eq!(
+            inner.indexers[0]["fields"][0]["value"],
+            format!("http://localhost:9696/{indexer_id}/")
+        );
+    }
+
+    let add_only = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"syncLevel":"addOnly","prowlarrUrl":"http://prowlarr-new.example:9696"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_only.status(), StatusCode::ACCEPTED);
+    let add_only_sync = run_application_sync(&app, None).await;
+    let body = response_json(add_only_sync).await;
+    assert_eq!(body["added"], 0);
+    assert_eq!(body["updated"], 0);
+    {
+        let inner = remote.inner.lock().unwrap();
+        assert_eq!(inner.indexers.len(), 1);
+        assert_eq!(
+            inner.indexers[0]["fields"][0]["value"],
+            format!("http://localhost:9696/{indexer_id}/")
+        );
+    }
+
+    let full_sync = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syncLevel":"fullSync"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_sync.status(), StatusCode::ACCEPTED);
+    let updated = run_application_sync(&app, None).await;
+    let body = response_json(updated).await;
+    assert_eq!(body["failed"], 0);
+    assert_eq!(body["added"], 0);
+    assert_eq!(body["updated"], 1);
+    assert_eq!(body["removed"], 0);
+    let writes_after_update = {
+        let inner = remote.inner.lock().unwrap();
+        assert_eq!(inner.indexers.len(), 1);
+        assert_eq!(inner.indexers[0]["id"], 41);
+        assert_eq!(
+            inner.indexers[0]["fields"][0]["value"],
+            format!("http://prowlarr-new.example:9696/{indexer_id}/")
+        );
+        inner.writes.len()
+    };
+
+    let steady = run_application_sync(&app, None).await;
+    let body = response_json(steady).await;
+    assert_eq!(body["added"], 0);
+    assert_eq!(body["updated"], 0);
+    assert_eq!(
+        remote.inner.lock().unwrap().writes.len(),
+        writes_after_update
+    );
+}
+
+#[tokio::test]
+async fn migration_0007_backfills_destination_and_prowlarr_url() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    for sql in [
+        include_str!("../migrations/0001_indexers.sql"),
+        include_str!("../migrations/0002_auth.sql"),
+        include_str!("../migrations/0003_indexer_version.sql"),
+        include_str!("../migrations/0004_clear_legacy_indexer_credentials.sql"),
+        include_str!("../migrations/0005_applications.sql"),
+        include_str!("../migrations/0006_application_sync.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO application
+            (name, implementation, base_url, api_key, prowlarr_url, sync_level,
+             sync_categories, tags, added, created_at, updated_at)
+         VALUES ('Upgrade', 'radarr', 'http://radarr.example:7878', 'key',
+                 'http://prowlarr.example:9696', 'fullSync', '[]', '[]',
+                 'now', 'now', 'now')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_indexer_map
+            (app_id, indexer_id, remote_indexer_id, remote_indexer_name)
+         VALUES (1, 7, 41, 'NZB (Prowlarr)')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/0007_app_indexer_map_destination.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let row = sqlx::query_as::<_, (String, String)>(
+        "SELECT destination, prowlarr_url FROM app_indexer_map WHERE id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "http://radarr.example:7878");
+    assert_eq!(row.1, "http://prowlarr.example:9696");
+}
+
+#[tokio::test]
+async fn application_sync_replaces_mapping_when_remote_reuses_an_id() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB Reuse",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-reuse.example/api",
+            "apiKey": "secret-key",
+            "categories": [2000],
+            "priority": 10
+        }),
+    )
+    .await;
+    create_full_application(
+        &app,
+        json!({
+            "name": "Reuse Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(response_json(first).await["added"], 1);
+    {
+        let mut inner = remote.inner.lock().unwrap();
+        inner.indexers = vec![unrelated_remote_indexer(41)];
+        inner.next_id = 42;
+        inner.writes.clear();
+    }
+
+    let second = run_application_sync(&app, None).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let body = response_json(second).await;
+    assert_eq!(body["failed"], 0);
+    assert_eq!(body["added"], 1);
+    assert_eq!(body["updated"], 0);
+    assert_eq!(body["removed"], 0);
+    let inner = remote.inner.lock().unwrap();
+    assert_eq!(inner.indexers.len(), 2);
+    let unrelated = inner
+        .indexers
+        .iter()
+        .find(|indexer| indexer["id"] == 41)
+        .expect("reused id preserved");
+    assert_eq!(unrelated["name"], "Unrelated Indexer");
+    assert_eq!(
+        unrelated["fields"][0]["value"],
+        "https://unrelated.example/api"
+    );
+    assert!(inner.writes.iter().all(|write| write.starts_with("POST ")));
+}
+
+#[tokio::test]
+async fn application_sync_adopts_existing_remote_indexers_for_prowlarr_url() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB Adopt",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-adopt.example/api",
+            "apiKey": "secret-adopt",
+            "categories": [2000],
+            "priority": 10
+        }),
+    )
+    .await;
+    let indexer_id = indexer["id"].as_i64().unwrap();
+    {
+        let mut inner = remote.inner.lock().unwrap();
+        inner.indexers.push(json!({
+            "id": 91,
+            "name": "NZB Adopt (Prowlarr)",
+            "implementation": "Newznab",
+            "configContract": "NewznabSettings",
+            "enableRss": true,
+            "enableAutomaticSearch": true,
+            "enableInteractiveSearch": true,
+            "priority": 10,
+            "tags": [],
+            "fields": [
+                {"order": 0, "name": "baseUrl", "value": format!("http://localhost:9696/{indexer_id}/")},
+                {"order": 1, "name": "apiPath", "value": "/api"},
+                {"order": 2, "name": "apiKey", "value": "********"},
+                {"order": 3, "name": "categories", "value": [2000]}
+            ]
+        }));
+    }
+    create_full_application(
+        &app,
+        json!({
+            "name": "Adopt Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = response_json(first).await;
+    assert_eq!(first_body["added"], 0);
+    assert_eq!(first_body["updated"], 0);
+    {
+        let inner = remote.inner.lock().unwrap();
+        assert_eq!(inner.indexers.len(), 1);
+        assert_eq!(inner.indexers[0]["id"], 91);
+        assert!(inner.writes.is_empty());
+    }
+
+    let delete = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!("/api/v1/indexer/{indexer_id}")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), StatusCode::OK);
+    let removed = run_application_sync(&app, None).await;
+    let removed_body = response_json(removed).await;
+    assert_eq!(removed_body["removed"], 1);
+    assert!(remote.inner.lock().unwrap().indexers.is_empty());
+}
+
+#[tokio::test]
+async fn application_sync_reports_remote_failures() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB A",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-a.example/api",
+            "apiKey": "secret-a",
+            "categories": [2000]
+        }),
+    )
+    .await;
+    create_full_application(
+        &app,
+        json!({
+            "name": "Bad Key Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "wrong-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+
+    let response = run_application_sync(&app, None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response_json(response).await;
+    assert_eq!(body["failed"], 1);
+    assert_eq!(body["applications"][0]["status"], "failed");
+    assert_eq!(body["applications"][0]["error"], "remote returned HTTP 401");
+    assert!(remote.inner.lock().unwrap().indexers.is_empty());
+}
+
+async fn same_origin_newznab_mock(
+    headers: axum::http::HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    match params.get("t").map(String::as_str) {
+        Some("caps") => xml_response(StatusCode::OK, CAPS_XML),
+        Some("search") => {
+            let host = headers
+                .get(header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("localhost");
+            let body = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\" \
+                 xmlns:newznab=\"http://www.newznab.com/DTD/2010/feeds/attributes/\">\
+                 <channel><item><title>Matrix NZB</title><guid>dl-1</guid>\
+                 <link>http://{host}/nzb/1</link>\
+                 <enclosure url=\"http://{host}/nzb/1\" length=\"9\" type=\"application/x-nzb\"/>\
+                 <newznab:attr name=\"category\" value=\"2000\"/>\
+                 </item></channel></rss>"
+            );
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                body,
+            )
+                .into_response()
+        }
+        _ => (StatusCode::BAD_REQUEST, "unexpected request type").into_response(),
+    }
+}
+
+async fn proxy_download_mock() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html"),
+            (
+                header::CONTENT_DISPOSITION,
+                "inline; filename=\"evil.html\"",
+            ),
+        ],
+        "nzb-bytes",
+    )
+        .into_response()
+}
+
+async fn proxy_download_huge_mock() -> Response {
+    let chunk = vec![b'x'; 1024 * 1024];
+    let body = Body::from_stream(futures_util::stream::iter(
+        std::iter::repeat_n(chunk, 65).map(Ok::<_, std::io::Error>),
+    ));
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-nzb")],
+        body,
+    )
+        .into_response()
+}
+
+async fn proxy_download_redirect_mock() -> Response {
+    (
+        StatusCode::FOUND,
+        [(header::LOCATION, "https://evil.example/nzb/1")],
+        "",
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn proxy_download_fetches_same_origin_and_rejects_foreign_links() {
+    let app = test_app().await;
+    let upstream = start_mock(
+        Router::new()
+            .route("/api", get(same_origin_newznab_mock))
+            .route("/nzb/1", get(proxy_download_mock))
+            .route("/nzb/huge", get(proxy_download_huge_mock))
+            .route("/nzb/redirect", get(proxy_download_redirect_mock)),
+    )
+    .await;
+    let origin = upstream.trim_end_matches("/api").to_string();
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "Download Newznab",
+            "implementation": "newznab",
+            "baseUrl": upstream,
+            "apiKey": "secret-key",
+            "categories": [2000]
+        }),
+    )
+    .await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    let search = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=search&q=matrix&apikey={API_KEY}"))
+                .header(header::HOST, "prowlarr.test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search.status(), StatusCode::OK);
+    let search_body = response_text(search).await;
+    assert!(search_body.contains(&format!("http://prowlarr.test/{id}/download?link=")));
+
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("link", &format!("{origin}/nzb/1"))
+        .append_pair("apikey", API_KEY)
+        .finish();
+    let download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/download?{encoded}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(
+        download.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/x-nzb"
+    );
+    assert_eq!(
+        download
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("attachment; filename=\"prowlarr-{id}.nzb\"")
+    );
+    assert_eq!(
+        download.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(response_text(download).await, "nzb-bytes");
+
+    for path in ["huge", "redirect"] {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("link", &format!("{origin}/nzb/{path}"))
+            .append_pair("apikey", API_KEY)
+            .finish();
+        let failure = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/{id}/download?{encoded}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failure.status(), StatusCode::BAD_GATEWAY, "{path}");
+    }
+
+    let alias = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/indexer/{id}/download?{encoded}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(alias.status(), StatusCode::OK);
+
+    let foreign = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("link", "https://evil.example/nzb/1")
+        .append_pair("apikey", API_KEY)
+        .finish();
+    let foreign_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/download?{foreign}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign_response.status(), StatusCode::BAD_REQUEST);
+
+    let mut credential_url = url::Url::parse(&format!("{origin}/nzb/1")).unwrap();
+    credential_url.set_username("user").unwrap();
+    credential_url.set_password(Some("pass")).unwrap();
+    let credentials = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("link", credential_url.as_str())
+        .append_pair("apikey", API_KEY)
+        .finish();
+    let credentials_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/download?{credentials}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(credentials_response.status(), StatusCode::BAD_REQUEST);
+
+    let unauthorized = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/{id}/download?link={}&apikey=wrong",
+                    url::form_urlencoded::byte_serialize(format!("{origin}/nzb/1").as_bytes())
+                        .collect::<String>()
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
 }

@@ -1,9 +1,11 @@
 pub mod application_resource;
+pub mod application_sync;
 pub mod applications;
 pub mod auth;
 pub mod dto;
 pub mod indexer_resource;
 pub mod indexers;
+pub mod proxy;
 pub mod release_resource;
 pub mod search;
 pub mod system;
@@ -19,6 +21,8 @@ pub fn public_router() -> Router<AppState> {
         .route("/auth/setup", post(auth::setup))
         .route("/auth/login", post(auth::login))
         .route("/auth/logout", post(auth::logout))
+        .route("/indexer/{id}/newznab", get(proxy::newznab))
+        .route("/indexer/{id}/download", get(proxy::download))
 }
 
 pub fn protected_router() -> Router<AppState> {
@@ -40,6 +44,7 @@ pub fn protected_router() -> Router<AppState> {
         )
         .route("/applications/test", post(applications::test_config))
         .route("/applications/schema", get(applications::schema))
+        .route("/applications/sync", post(application_sync::sync))
         .route(
             "/applications/{id}",
             get(applications::get)

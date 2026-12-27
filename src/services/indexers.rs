@@ -20,6 +20,7 @@ pub struct IndexerInput {
     pub enable: Option<bool>,
     pub priority: Option<i32>,
     pub app_profile_id: Option<i64>,
+    pub tags: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -30,11 +31,22 @@ pub struct IndexerTestResult {
     pub message: String,
 }
 
+#[derive(Debug)]
+pub struct DownloadFile {
+    pub bytes: Vec<u8>,
+}
+
+pub struct ProxySearchResult {
+    pub indexer: Option<Indexer>,
+    pub releases: Vec<Release>,
+}
+
 pub struct IndexerService {
     repository: Arc<dyn IndexerRepository>,
     client: reqwest::Client,
     search_slots: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
+    download_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl IndexerService {
@@ -44,6 +56,7 @@ impl IndexerService {
             client: indexer_search::build_http_client(),
             search_slots: Arc::new(tokio::sync::Semaphore::new(SEARCH_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
+            download_slots: Arc::new(tokio::sync::Semaphore::new(DOWNLOAD_CONCURRENCY)),
         }
     }
 
@@ -110,6 +123,7 @@ impl IndexerService {
             enable: input.enable.unwrap_or(existing.enable),
             priority: input.priority.unwrap_or(existing.priority),
             app_profile_id: input.app_profile_id.unwrap_or(existing.app_profile_id),
+            tags: input.tags.unwrap_or(existing.tags),
         };
         let fields = validate(resolved)?;
         if destination_changed && !key_supplied {
@@ -168,6 +182,7 @@ impl IndexerService {
             enable: fields.enable,
             priority: fields.priority,
             app_profile_id: fields.app_profile_id,
+            tags: fields.tags.clone(),
             added: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -207,6 +222,87 @@ impl IndexerService {
         }
     }
 
+    /// Fetch a release download from the indexer while keeping the upstream request on the
+    /// indexer's own origin so the proxy cannot be used as an arbitrary outbound fetcher.
+    pub async fn download(
+        &self,
+        indexer: &Indexer,
+        link: &str,
+    ) -> Result<DownloadFile, ServiceError> {
+        let requested = url::Url::parse(link).map_err(|_| {
+            ServiceError::BadRequest("download link is not a valid URL".to_string())
+        })?;
+        if !matches!(requested.scheme(), "http" | "https")
+            || requested.host_str().is_none()
+            || !requested.username().is_empty()
+            || requested.password().is_some()
+        {
+            return Err(ServiceError::BadRequest(
+                "download link must be an http(s) URL without embedded credentials".to_string(),
+            ));
+        }
+        let base = url::Url::parse(&indexer.base_url)
+            .map_err(|_| ServiceError::BadGateway("indexer base URL is not valid".to_string()))?;
+        let same_origin = requested.scheme() == base.scheme()
+            && requested.host_str() == base.host_str()
+            && requested.port_or_known_default() == base.port_or_known_default();
+        if !same_origin {
+            return Err(ServiceError::BadRequest(
+                "download link must use the indexer's origin".to_string(),
+            ));
+        }
+
+        let _permit = match tokio::time::timeout(
+            SEARCH_SLOT_WAIT,
+            self.download_slots.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                return Err(ServiceError::BadGateway(
+                    "download service is busy; try again".to_string(),
+                ));
+            }
+        };
+
+        let mut response = self.client.get(requested).send().await.map_err(|error| {
+            let reason = indexer_search::request_error(error);
+            tracing::warn!(indexer_id = indexer.id, %reason, "indexer download request failed");
+            ServiceError::BadGateway("download request failed".to_string())
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ServiceError::BadGateway(format!(
+                "indexer download returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_DOWNLOAD_BYTES as u64)
+        {
+            return Err(ServiceError::BadGateway(
+                "indexer download was too large".to_string(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            let reason = indexer_search::request_error(error);
+            tracing::warn!(indexer_id = indexer.id, %reason, "indexer download stream failed");
+            ServiceError::BadGateway("could not read indexer download".to_string())
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+                return Err(ServiceError::BadGateway(
+                    "indexer download was too large".to_string(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        Ok(DownloadFile { bytes })
+    }
+
     /// Search the selected enabled Newznab/Torznab indexers.
     ///
     /// Results from working indexers are returned even if another indexer fails. If every
@@ -218,10 +314,72 @@ impl IndexerService {
         limit: Option<u32>,
         offset: Option<u32>,
     ) -> Result<Vec<Release>, ServiceError> {
+        self.search_impl(query, indexer_ids, limit, offset, None, false)
+            .await
+            .map(|(releases, _)| releases)
+    }
+
+    pub async fn search_with_categories(
+        &self,
+        query: Option<&str>,
+        indexer_ids: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        requested_categories: Option<&[i32]>,
+    ) -> Result<Vec<Release>, ServiceError> {
+        self.search_impl(
+            query,
+            indexer_ids,
+            limit,
+            offset,
+            requested_categories,
+            false,
+        )
+        .await
+        .map(|(releases, _)| releases)
+    }
+
+    /// Proxy search path: category-only recent-feed requests from remote applications may omit
+    /// the query, while the interactive search API keeps requiring one.
+    pub async fn search_proxy(
+        &self,
+        indexer_id: i64,
+        query: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        requested_categories: &[i32],
+    ) -> Result<ProxySearchResult, ServiceError> {
+        let id_list = indexer_id.to_string();
+        self.search_impl(
+            query,
+            Some(&id_list),
+            limit,
+            offset,
+            Some(requested_categories),
+            true,
+        )
+        .await
+        .map(|(releases, matched)| ProxySearchResult {
+            indexer: matched.into_iter().find(|indexer| indexer.id == indexer_id),
+            releases,
+        })
+    }
+
+    async fn search_impl(
+        &self,
+        query: Option<&str>,
+        indexer_ids: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        requested_categories: Option<&[i32]>,
+        allow_empty_query: bool,
+    ) -> Result<(Vec<Release>, Vec<Indexer>), ServiceError> {
         let mut errors = Vec::new();
         let query = query.unwrap_or_default().trim();
         if query.is_empty() {
-            errors.push(ValidationError::new("query", "Search query is required"));
+            if !allow_empty_query {
+                errors.push(ValidationError::new("query", "Search query is required"));
+            }
         } else if query.chars().count() > 200 {
             errors.push(ValidationError::new(
                 "query",
@@ -281,9 +439,11 @@ impl IndexerService {
             .collect();
 
         if matching.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
+        let matched_indexers = matching.clone();
+        let requested_categories = requested_categories.unwrap_or_default().to_vec();
         let mut tasks = tokio::task::JoinSet::new();
         for indexer in matching {
             let semaphore = self.search_slots.clone();
@@ -291,6 +451,7 @@ impl IndexerService {
             let client = self.client.clone();
             let query = query.to_string();
             let offset = offset.unwrap_or(0);
+            let requested_categories = requested_categories.clone();
             tasks.spawn(async move {
                 let _permit =
                     match tokio::time::timeout(SEARCH_SLOT_WAIT, semaphore.acquire_owned()).await {
@@ -322,8 +483,15 @@ impl IndexerService {
                         );
                     }
                 }
-                let result =
-                    indexer_search::search_indexer(&client, &indexer, &query, limit, offset).await;
+                let result = indexer_search::search_indexer(
+                    &client,
+                    &indexer,
+                    &query,
+                    limit,
+                    offset,
+                    &requested_categories,
+                )
+                .await;
                 (indexer.name, result)
             });
         }
@@ -360,7 +528,7 @@ impl IndexerService {
             )));
         }
 
-        Ok(results)
+        Ok((results, matched_indexers))
     }
 }
 
@@ -375,6 +543,7 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
         enable: input.enable.unwrap_or(true),
         priority: input.priority.unwrap_or(25),
         app_profile_id: input.app_profile_id.unwrap_or(1),
+        tags: input.tags.unwrap_or_default(),
     };
     if is_masked_secret(&resolved.api_key) {
         return Err(ServiceError::Validation(vec![ValidationError::new(
@@ -387,7 +556,9 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
 
 const SEARCH_CONCURRENCY: usize = 4;
 const TEST_CONCURRENCY: usize = 2;
+const DOWNLOAD_CONCURRENCY: usize = 2;
 const MAX_AGGREGATE_RESULTS: usize = 5000;
+const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const SEARCH_SLOT_WAIT: Duration = Duration::from_secs(30);
 
 struct ResolvedFields {
@@ -400,6 +571,7 @@ struct ResolvedFields {
     enable: bool,
     priority: i32,
     app_profile_id: i64,
+    tags: Vec<i32>,
 }
 
 fn validate(input: ResolvedFields) -> Result<IndexerFields, ServiceError> {
@@ -500,6 +672,18 @@ fn validate(input: ResolvedFields) -> Result<IndexerFields, ServiceError> {
         categories.dedup();
     }
 
+    let mut tags = input.tags;
+    if tags.iter().any(|tag| *tag < 0) {
+        errors.push(ValidationError::new(
+            "tags",
+            "Tags must be non-negative integers",
+        ));
+        tags.clear();
+    } else {
+        tags.sort_unstable();
+        tags.dedup();
+    }
+
     if input.priority < 1 || input.priority > 100 {
         errors.push(ValidationError::new(
             "priority",
@@ -528,6 +712,7 @@ fn validate(input: ResolvedFields) -> Result<IndexerFields, ServiceError> {
         enable: input.enable,
         priority: input.priority,
         app_profile_id: input.app_profile_id,
+        tags,
     })
 }
 
@@ -536,4 +721,105 @@ fn duplicate_name_error() -> ServiceError {
         "name",
         "An indexer with this name already exists",
     )])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Indexer;
+    use crate::repositories::{IndexerFields, IndexerRepository, RepositoryError};
+    use async_trait::async_trait;
+
+    struct SnapshotRepository {
+        indexer: Indexer,
+    }
+
+    #[async_trait]
+    impl IndexerRepository for SnapshotRepository {
+        async fn list(&self) -> Result<Vec<Indexer>, RepositoryError> {
+            Ok(vec![self.indexer.clone()])
+        }
+
+        async fn get(&self, id: i64) -> Result<Option<Indexer>, RepositoryError> {
+            Ok((id == self.indexer.id).then(|| self.indexer.clone()))
+        }
+
+        async fn create(
+            &self,
+            _fields: IndexerFields,
+            _added: String,
+            _created_at: String,
+            _updated_at: String,
+        ) -> Result<Indexer, RepositoryError> {
+            Err(RepositoryError::Conflict)
+        }
+
+        async fn update(
+            &self,
+            _id: i64,
+            _fields: IndexerFields,
+            _expected_version: i64,
+            _updated_at: String,
+        ) -> Result<Option<Indexer>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn delete(&self, _id: i64) -> Result<bool, RepositoryError> {
+            Ok(false)
+        }
+    }
+
+    async fn unit_rss_mock() -> impl axum::response::IntoResponse {
+        (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "application/xml; charset=utf-8",
+            )],
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+<channel><title>Mock</title><item>
+<title>Unit Release</title>
+<guid>guid-1</guid>
+<link>https://indexer.example/nzb/1</link>
+</item></channel></rss>"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn proxy_search_returns_snapshot_for_requested_indexer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock indexer");
+        let address = listener.local_addr().expect("mock address");
+        tokio::spawn(async move {
+            let app = axum::Router::new().route("/api", axum::routing::get(unit_rss_mock));
+            let _ = axum::serve(listener, app).await;
+        });
+        let indexer = Indexer {
+            id: 7,
+            version: 1,
+            name: "Snapshot Newznab".to_string(),
+            implementation: "newznab".to_string(),
+            protocol: "usenet".to_string(),
+            base_url: format!("http://{address}/api"),
+            api_key: "snapshot-key".to_string(),
+            categories: vec![2000],
+            enable: true,
+            priority: 10,
+            app_profile_id: 1,
+            tags: Vec::new(),
+            added: "2026-12-27T00:00:00Z".to_string(),
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: "2026-12-27T00:00:00Z".to_string(),
+        };
+        let service = IndexerService::new(Arc::new(SnapshotRepository { indexer }));
+        let result = service
+            .search_proxy(7, Some("matrix"), Some(10), Some(0), &[])
+            .await
+            .expect("proxy search");
+        assert_eq!(result.releases.len(), 1);
+        let matched = result.indexer.expect("matched indexer snapshot");
+        assert_eq!(matched.id, 7);
+        assert_eq!(matched.api_key, "snapshot-key");
+    }
 }
