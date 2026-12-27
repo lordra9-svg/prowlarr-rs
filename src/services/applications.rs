@@ -91,7 +91,7 @@ impl ApplicationService {
             .map(str::trim)
             .is_some_and(|value| !value.is_empty() && !is_masked_secret(value));
         let api_key = match input.api_key {
-            Some(value) if is_masked_secret(&value) => existing.api_key.clone(),
+            Some(value) if is_masked_secret(value.trim()) => existing.api_key.clone(),
             Some(value) => value,
             None => existing.api_key.clone(),
         };
@@ -203,7 +203,7 @@ fn validate_create(input: ApplicationInput) -> Result<ApplicationFields, Service
         sync_categories: input.sync_categories.unwrap_or_default(),
         tags: input.tags.unwrap_or_default(),
     };
-    if is_masked_secret(&resolved.api_key) {
+    if is_masked_secret(resolved.api_key.trim()) {
         return Err(ServiceError::Validation(vec![ValidationError::new(
             "apiKey",
             "Enter the API key; the masked value cannot be used",
@@ -479,6 +479,14 @@ mod tests {
         input.api_key = Some("********".to_string());
         let error = validate_create(input).unwrap_err();
         assert!(matches!(error, ServiceError::Validation(_)));
+
+        let mut input = base_input();
+        input.api_key = Some("  ********  ".to_string());
+        let error = validate_create(input).unwrap_err();
+        let ServiceError::Validation(errors) = error else {
+            panic!("expected validation errors");
+        };
+        assert!(errors.iter().any(|error| error.property_name == "apiKey"));
 
         let mut input = base_input();
         input.base_url = Some("ftp://example.com".to_string());
