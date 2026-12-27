@@ -53,6 +53,7 @@ pub struct AppIndexerMapRow {
     pub indexer_id: i64,
     pub remote_indexer_id: i64,
     pub remote_indexer_name: String,
+    pub destination: String,
 }
 
 impl From<AppIndexerMapRow> for AppIndexerMap {
@@ -63,6 +64,7 @@ impl From<AppIndexerMapRow> for AppIndexerMap {
             indexer_id: row.indexer_id,
             remote_indexer_id: row.remote_indexer_id,
             remote_indexer_name: row.remote_indexer_name,
+            destination: row.destination,
         }
     }
 }

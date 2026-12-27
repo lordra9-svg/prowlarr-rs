@@ -34,7 +34,7 @@ pub fn caps_xml(indexer: &Indexer) -> String {
     }
 
     let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps>\n  <server title=\"prowlarr-rs\"/>\n  <limits max=\"1000\" default=\"100\"/>\n  <searching>\n    <search available=\"true\" supportedParams=\"q\"/>\n    <tv-search available=\"true\" supportedParams=\"q\"/>\n    <movie-search available=\"true\" supportedParams=\"q\"/>\n    <music-search available=\"true\" supportedParams=\"q\"/>\n    <book-search available=\"true\" supportedParams=\"q\"/>\n  </searching>\n  <categories>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<caps>\n  <server title=\"prowlarr-rs\"/>\n  <limits max=\"1000\" default=\"100\"/>\n  <searching>\n    <search available=\"yes\" supportedParams=\"q\"/>\n    <tv-search available=\"yes\" supportedParams=\"q\"/>\n    <movie-search available=\"yes\" supportedParams=\"q\"/>\n    <music-search available=\"yes\" supportedParams=\"q\"/>\n    <book-search available=\"yes\" supportedParams=\"q\"/>\n  </searching>\n  <categories>\n",
     );
     for (parent, children) in groups {
         xml.push_str(&format!(
@@ -82,7 +82,11 @@ pub fn releases_xml(
         let proxied_download = release
             .download_url
             .as_deref()
-            .map(|link| proxied_download_url(proxy_base, indexer.id, api_key, link));
+            .and_then(|link| proxied_download_url(proxy_base, indexer.id, api_key, link));
+        let direct_magnet = release
+            .download_url
+            .as_deref()
+            .filter(|link| url::Url::parse(link).is_ok_and(|parsed| parsed.scheme() == "magnet"));
         let guid_leaks_download = matches!(
             release.download_url.as_deref(),
             Some(url) if url == release.guid
@@ -106,6 +110,7 @@ pub fn releases_xml(
             .and_then(|url| sanitize_public_url(url, &indexer.api_key));
         let link = proxied_download
             .as_deref()
+            .or(direct_magnet)
             .or(release.magnet_url.as_deref())
             .or(safe_info.as_deref());
         if let Some(link) = link {
@@ -266,15 +271,28 @@ fn is_sensitive_query_name(name: &str) -> bool {
         || lower.ends_with("secretkey")
 }
 
-fn proxied_download_url(proxy_base: &str, indexer_id: i64, api_key: &str, link: &str) -> String {
+fn proxied_download_url(
+    proxy_base: &str,
+    indexer_id: i64,
+    api_key: &str,
+    link: &str,
+) -> Option<String> {
+    let parsed = url::Url::parse(link).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("link", link)
         .append_pair("apikey", api_key)
         .finish();
-    format!(
+    Some(format!(
         "{}/{indexer_id}/download?{query}",
         proxy_base.trim_end_matches('/')
-    )
+    ))
 }
 
 pub fn matches_categories(release: &Release, requested: &[i32]) -> bool {
@@ -359,6 +377,36 @@ mod tests {
         assert!(xml.contains("<category id=\"2000\" name=\"Movies\">"));
         assert!(xml.contains("<subcat id=\"2040\""));
         assert!(xml.contains("<category id=\"5000\""));
+        assert!(xml.contains("<search available=\"yes\" supportedParams=\"q\"/>"));
+        assert!(xml.contains("<tv-search available=\"yes\" supportedParams=\"q\"/>"));
+        assert!(xml.contains("<movie-search available=\"yes\" supportedParams=\"q\"/>"));
+        assert!(xml.contains("<music-search available=\"yes\" supportedParams=\"q\"/>"));
+        assert!(xml.contains("<book-search available=\"yes\" supportedParams=\"q\"/>"));
+        assert!(!xml.contains("available=\"true\""));
+    }
+
+    #[test]
+    fn keeps_magnet_download_links_direct() {
+        let release = Release {
+            guid: "guid-magnet".to_string(),
+            title: "Magnet Release".to_string(),
+            indexer_id: 7,
+            indexer: "Example".to_string(),
+            size: 10,
+            download_url: Some("magnet:?xt=urn:btih:abc".to_string()),
+            info_url: None,
+            comment_url: None,
+            publish_date: None,
+            protocol: "torrent".to_string(),
+            categories: vec![2000],
+            seeders: None,
+            leechers: None,
+            magnet_url: None,
+        };
+        let xml = releases_xml(&indexer(), &[release], "https://prowlarr.test", "api-key");
+        assert!(xml.contains("<link>magnet:?xt=urn:btih:abc</link>"));
+        assert!(!xml.contains("/download?"));
+        assert!(!xml.contains("<enclosure"));
     }
 
     #[test]

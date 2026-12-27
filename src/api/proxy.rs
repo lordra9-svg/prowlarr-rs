@@ -46,13 +46,6 @@ pub async fn newznab(
                         .map(|value| value.trim())
                         .filter(|value| !value.is_empty())
                 });
-            let Some(query) = query else {
-                return xml_response(
-                    StatusCode::BAD_REQUEST,
-                    indexer_proxy::error_xml(201, "Missing parameter (q)"),
-                );
-            };
-
             let limit = match params.get("limit") {
                 Some(raw) => match raw.trim().parse::<u32>() {
                     Ok(limit) if (1..=1000).contains(&limit) => limit,
@@ -93,12 +86,12 @@ pub async fn newznab(
             let id_list = id.to_string();
             let result = state
                 .indexers
-                .search_with_categories(
-                    Some(query),
+                .search_proxy(
+                    query,
                     Some(&id_list),
                     Some(limit),
                     Some(offset),
-                    Some(&requested_categories),
+                    &requested_categories,
                 )
                 .await;
             match result {
@@ -109,7 +102,7 @@ pub async fn newznab(
                             indexer_proxy::matches_categories(release, &requested_categories)
                         })
                         .collect::<Vec<_>>();
-                    let proxy_base = proxy_base_url(&headers).unwrap_or_default();
+                    let proxy_base = proxy_base_url(&state, &headers).unwrap_or_default();
                     xml_response(
                         StatusCode::OK,
                         indexer_proxy::releases_xml(&indexer, &releases, &proxy_base, &api_key),
@@ -236,7 +229,20 @@ async fn enabled_indexer(state: &AppState, id: i64) -> Result<Indexer, Response>
     Ok(indexer)
 }
 
-fn proxy_base_url(headers: &HeaderMap) -> Option<String> {
+fn proxy_base_url(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    if let Some(configured) = state.external_url.as_deref() {
+        let parsed = url::Url::parse(configured.trim()).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || parsed.host_str().is_none()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return None;
+        }
+        return Some(parsed.to_string().trim_end_matches('/').to_string());
+    }
     let host = headers.get(header::HOST)?.to_str().ok()?.trim();
     if host.is_empty()
         || host.len() > 255

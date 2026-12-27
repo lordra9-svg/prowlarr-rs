@@ -309,7 +309,7 @@ impl IndexerService {
         limit: Option<u32>,
         offset: Option<u32>,
     ) -> Result<Vec<Release>, ServiceError> {
-        self.search_with_categories(query, indexer_ids, limit, offset, None)
+        self.search_impl(query, indexer_ids, limit, offset, None, false)
             .await
     }
 
@@ -321,10 +321,53 @@ impl IndexerService {
         offset: Option<u32>,
         requested_categories: Option<&[i32]>,
     ) -> Result<Vec<Release>, ServiceError> {
+        self.search_impl(
+            query,
+            indexer_ids,
+            limit,
+            offset,
+            requested_categories,
+            false,
+        )
+        .await
+    }
+
+    /// Proxy search path: category-only recent-feed requests from remote applications may omit
+    /// the query, while the interactive search API keeps requiring one.
+    pub async fn search_proxy(
+        &self,
+        query: Option<&str>,
+        indexer_ids: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        requested_categories: &[i32],
+    ) -> Result<Vec<Release>, ServiceError> {
+        self.search_impl(
+            query,
+            indexer_ids,
+            limit,
+            offset,
+            Some(requested_categories),
+            true,
+        )
+        .await
+    }
+
+    async fn search_impl(
+        &self,
+        query: Option<&str>,
+        indexer_ids: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        requested_categories: Option<&[i32]>,
+        allow_empty_query: bool,
+    ) -> Result<Vec<Release>, ServiceError> {
         let mut errors = Vec::new();
         let query = query.unwrap_or_default().trim();
         if query.is_empty() {
-            errors.push(ValidationError::new("query", "Search query is required"));
+            if !allow_empty_query {
+                errors.push(ValidationError::new("query", "Search query is required"));
+            }
         } else if query.chars().count() > 200 {
             errors.push(ValidationError::new(
                 "query",

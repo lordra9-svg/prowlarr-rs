@@ -70,6 +70,7 @@ pub trait AppIndexerMapRepository: Send + Sync {
         indexer_id: i64,
         remote_indexer_id: i64,
         remote_indexer_name: &str,
+        destination: &str,
     ) -> Result<AppIndexerMap, RepositoryError>;
     async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
 }

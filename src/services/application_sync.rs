@@ -108,17 +108,21 @@ impl ApplicationSyncService {
                         error: None,
                     });
                 }
-                Err(error) => {
+                Err((error, counts)) => {
                     failed += 1;
+                    totals.added += counts.added;
+                    totals.updated += counts.updated;
+                    totals.removed += counts.removed;
+                    totals.skipped += counts.skipped;
                     applications_result.push(ApplicationSyncResult {
                         application_id: application.id,
                         name: application.name,
                         implementation: application.implementation,
                         status: "failed",
-                        added: 0,
-                        updated: 0,
-                        removed: 0,
-                        skipped: 0,
+                        added: counts.added,
+                        updated: counts.updated,
+                        removed: counts.removed,
+                        skipped: counts.skipped,
                         error: Some(error),
                     });
                 }
@@ -142,7 +146,31 @@ impl ApplicationSyncService {
         indexers: &[Indexer],
         prowlarr_api_key: &str,
         force_sync: bool,
-    ) -> Result<SyncCounts, String> {
+    ) -> Result<SyncCounts, (String, SyncCounts)> {
+        let mut counts = SyncCounts::default();
+        match self
+            .sync_application_inner(
+                application,
+                indexers,
+                prowlarr_api_key,
+                force_sync,
+                &mut counts,
+            )
+            .await
+        {
+            Ok(()) => Ok(counts),
+            Err(error) => Err((error, counts)),
+        }
+    }
+
+    async fn sync_application_inner(
+        &self,
+        application: &Application,
+        indexers: &[Indexer],
+        prowlarr_api_key: &str,
+        force_sync: bool,
+        counts: &mut SyncCounts,
+    ) -> Result<(), String> {
         let remote_api_key = application.api_key.as_str();
         let remote_list = self
             .fetch_remote_indexers(application, remote_api_key)
@@ -152,6 +180,49 @@ impl ApplicationSyncService {
             .list_for_app(application.id)
             .await
             .map_err(|error| format!("could not load indexer mappings: {error}"))?;
+
+        // Mappings belong to the destination application they were created against. If the
+        // profile now points somewhere else, discard those mappings locally without touching
+        // the previous server or the new one; discovery below can adopt matching indexers.
+        let wrong_destination = mappings
+            .iter()
+            .filter(|mapping| mapping.destination != application.base_url)
+            .cloned()
+            .collect::<Vec<_>>();
+        for mapping in wrong_destination {
+            self.mappings
+                .delete(mapping.id)
+                .await
+                .map_err(|error| format!("could not delete stale indexer mapping: {error}"))?;
+            mappings.retain(|current| current.id != mapping.id);
+        }
+
+        // Reconcile obsolete mappings before discovery and creation so remote IDs stay
+        // one-to-one. A missing remote indexer, or a reused remote ID that no longer points
+        // at this local indexer, must not block name/URL adoption or cause an unrelated remote
+        // indexer to be overwritten or deleted.
+        let obsolete = mappings
+            .iter()
+            .filter(|mapping| {
+                let remote = remote_list.iter().find(|remote| {
+                    remote.get("id").and_then(Value::as_i64) == Some(mapping.remote_indexer_id)
+                });
+                match remote {
+                    Some(remote) => {
+                        !remote_matches_mapping(remote, application, mapping.indexer_id)
+                    }
+                    None => true,
+                }
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        for mapping in obsolete {
+            self.mappings
+                .delete(mapping.id)
+                .await
+                .map_err(|error| format!("could not delete stale indexer mapping: {error}"))?;
+            mappings.retain(|current| current.id != mapping.id);
+        }
 
         // Discover remote indexers that already point at this Prowlarr instance so they
         // can be updated instead of duplicated.
@@ -178,11 +249,10 @@ impl ApplicationSyncService {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let already_mapped = mappings.iter().any(|mapping| {
-                mapping.remote_indexer_id == remote_id
-                    || (!remote_name.is_empty() && mapping.remote_indexer_name == remote_name)
-            });
-            if already_mapped {
+            if mappings
+                .iter()
+                .any(|mapping| mapping.remote_indexer_id == remote_id)
+            {
                 continue;
             }
             if mappings
@@ -193,40 +263,26 @@ impl ApplicationSyncService {
             }
             let inserted = self
                 .mappings
-                .upsert(application.id, indexer_id, remote_id, &remote_name)
+                .upsert(
+                    application.id,
+                    indexer_id,
+                    remote_id,
+                    &remote_name,
+                    &application.base_url,
+                )
                 .await
                 .map_err(|error| format!("could not save indexer mapping: {error}"))?;
             mappings.push(inserted);
         }
 
-        let mut counts = SyncCounts::default();
         for indexer in indexers {
             let supported = is_supported_indexer(indexer);
             let tags_match = tags_match(application, indexer);
             let categories = effective_categories(application, indexer);
-            let mapping = match mappings
+            let mapping = mappings
                 .iter()
                 .find(|mapping| mapping.indexer_id == indexer.id)
-                .cloned()
-            {
-                Some(mapping) => {
-                    let remote_exists = remote_list.iter().any(|remote| {
-                        remote.get("id").and_then(Value::as_i64) == Some(mapping.remote_indexer_id)
-                    });
-                    if remote_exists {
-                        Some(mapping)
-                    } else {
-                        // The mapped remote indexer was deleted or the remote application was
-                        // rebuilt; drop the stale mapping so addOnly and fullSync both re-add it.
-                        self.mappings.delete(mapping.id).await.map_err(|error| {
-                            format!("could not delete stale indexer mapping: {error}")
-                        })?;
-                        mappings.retain(|current| current.id != mapping.id);
-                        None
-                    }
-                }
-                None => None,
-            };
+                .cloned();
 
             if let Some(mapping) = mapping {
                 if application.sync_level != "fullSync" || !supported || !tags_match {
@@ -296,7 +352,13 @@ impl ApplicationSyncService {
                             .unwrap_or_default();
                         let inserted = self
                             .mappings
-                            .upsert(application.id, indexer.id, new_id, remote_name)
+                            .upsert(
+                                application.id,
+                                indexer.id,
+                                new_id,
+                                remote_name,
+                                &application.base_url,
+                            )
                             .await
                             .map_err(|error| format!("could not save indexer mapping: {error}"))?;
                         mappings.push(inserted);
@@ -328,7 +390,13 @@ impl ApplicationSyncService {
                 .unwrap_or_default();
             let inserted = self
                 .mappings
-                .upsert(application.id, indexer.id, new_id, remote_name)
+                .upsert(
+                    application.id,
+                    indexer.id,
+                    new_id,
+                    remote_name,
+                    &application.base_url,
+                )
                 .await
                 .map_err(|error| format!("could not save indexer mapping: {error}"))?;
             mappings.push(inserted);
@@ -359,7 +427,7 @@ impl ApplicationSyncService {
             }
         }
 
-        Ok(counts)
+        Ok(())
     }
 
     async fn fetch_remote_indexers(
@@ -498,6 +566,12 @@ fn is_remote_newznab_indexer(remote: &Value) -> bool {
         .get("implementation")
         .and_then(Value::as_str)
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "newznab" | "torznab"))
+}
+
+fn remote_matches_mapping(remote: &Value, application: &Application, indexer_id: i64) -> bool {
+    field_str(remote, "baseUrl")
+        .and_then(|base_url| parse_remote_indexer_id(base_url, &application.prowlarr_url))
+        == Some(indexer_id)
 }
 
 fn parse_remote_indexer_id(base_url: &str, prowlarr_url: &str) -> Option<i64> {

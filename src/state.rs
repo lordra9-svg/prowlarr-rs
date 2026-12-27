@@ -12,6 +12,7 @@ pub struct AppState {
     pub auth: Arc<AuthService>,
     pub started_at: OffsetDateTime,
     pub migration_version: i32,
+    pub external_url: Option<String>,
 }
 
 impl AppState {
@@ -30,6 +31,12 @@ impl AppState {
             auth,
             started_at,
             migration_version,
+            external_url: None,
         }
+    }
+
+    pub fn with_external_url(mut self, external_url: Option<String>) -> Self {
+        self.external_url = external_url;
+        self
     }
 }

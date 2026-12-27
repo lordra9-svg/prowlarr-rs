@@ -17,7 +17,9 @@ async fn main() -> Result<()> {
     let config = Config::from_env()?;
     let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port)).await?;
     let pool = db::connect(&config.database_url).await?;
-    let state = bootstrap::sqlite_state(pool, config.api_key.clone(), config.secure_cookies).await;
+    let state = bootstrap::sqlite_state(pool, config.api_key.clone(), config.secure_cookies)
+        .await
+        .with_external_url(config.external_url.clone());
 
     // Ensure the API key exists and is logged before serving requests.
     state.auth.api_key().await?;

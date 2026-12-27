@@ -15,7 +15,7 @@ The public API targets Prowlarr's `/api/v1` base path. Implemented in this basel
 - Partial search results when one indexer fails; 502 when all selected indexers fail
 - Application profiles for Radarr/Sonarr/Lidarr/Readarr: `GET/POST /api/v1/applications`, `GET/PUT/DELETE /api/v1/applications/{id}`, `GET /api/v1/applications/schema`, and `POST /api/v1/applications/test` (connection test against the remote native system-status endpoint; masked keys and re-key on base URL change)
 - Application sync push: `POST /api/v1/applications/sync` (optional `{"forceSync": true}`) pushes enabled Newznab/Torznab indexers to saved application profiles using `syncLevel` (`addOnly`/`fullSync`), tag intersections and category filters, tracks remote ids in `app_indexer_map`, and removes remote indexers on full sync when a local indexer is deleted or no longer matches
-- Per-indexer Newznab/Torznab proxy at `GET /{id}/api` and `GET /api/v1/indexer/{id}/newznab` with `t=caps` and `t=search|tvsearch|movie|music|book` (query `apikey` or `X-Api-Key`); RSS links and enclosures point at the same-origin download proxy `GET /{id}/download?link=...&apikey=...`, which only fetches URLs from the configured indexer's origin and caps downloads at 64 MiB
+- Per-indexer Newznab/Torznab proxy at `GET /{id}/api` and `GET /api/v1/indexer/{id}/newznab` with `t=caps` and `t=search|tvsearch|movie|music|book` (query `apikey` or `X-Api-Key`, with `q` optional for recent feeds); RSS HTTP(S) links and enclosures point at the same-origin download proxy `GET /{id}/download?link=...&apikey=...` (magnet links stay direct), which only fetches URLs from the configured indexer's origin and caps downloads at 64 MiB
 - SQLite storage with SQLx migrations, Argon2id passwords, hashed sessions, API-key auth
 
 Planned next:
@@ -39,12 +39,13 @@ Defaults: listen on `0.0.0.0:9696`, SQLite at `sqlite://data/prowlarr-rs.db?mode
 | `PROWLARR_RS_DATABASE_URL` | `sqlite://data/prowlarr-rs.db?mode=rwc` |
 | `PROWLARR_RS_API_KEY` | generated on first use |
 | `PROWLARR_RS_SECURE_COOKIES` | `false` |
+| `PROWLARR_RS_EXTERNAL_URL` | derived from request `Host` / `X-Forwarded-Proto`; set to the public base URL (including any mount prefix) when behind a prefix-stripping reverse proxy |
 
 On a fresh database call `POST /api/v1/auth/setup` once to create the first admin.
 
 ## Indexer URL and credential notes
 
-Newznab/Torznab API keys are sent as the `apikey` query parameter, as those protocols require. Synced applications authenticate to the Prowlarr proxy with the Prowlarr API key configured on the application profile, while Prowlarr uses each application profile's own API key when pushing indexers to the remote app.
+Newznab/Torznab API keys are sent as the `apikey` query parameter, as those protocols require. Synced applications authenticate to the Prowlarr proxy with the Prowlarr API key configured on the application profile, while Prowlarr uses each application profile's own API key when pushing indexers to the remote app. After rotating the Prowlarr API key, run `POST /api/v1/applications/sync` with `{"forceSync": true}` for a `fullSync` profile; `addOnly` profiles do not rewrite existing remote indexers even when forced, so update those keys manually or temporarily use `fullSync`.
 Use `https://` for remote indexers; plain `http://` is allowed for trusted local endpoints but
 sends the key unencrypted on the network. Indexer requests disable automatic `Referer` headers
 and only follow redirects to the same scheme, host and port. Changing an indexer's base URL
@@ -82,7 +83,7 @@ commits, stop the new server first, then restore the snapshot that matches how i
   **and saved WAL** (and `-shm` if present) back together. Do not delete the restored WAL; it may
   hold committed transactions. Verify with `PRAGMA integrity_check;`.
 
-Migration `0006` is additive: it adds `tags` to indexers (default empty) and creates the `app_indexer_map` table for sync state, so existing indexer credentials are preserved. Applications with no tags continue to sync all matching indexers.
+Migration `0006` is additive: it adds `tags` to indexers (default empty) and creates the `app_indexer_map` table for sync state, so existing indexer credentials are preserved. Applications with no tags continue to sync all matching indexers. Migration `0007` adds the mapping destination column and backfills it from each profile's `baseUrl`, so mappings are scoped to the application server they were created against.
 
 Then start the old binary. The old binary otherwise rejects the newer `_sqlx_migrations` ledger.
 Never edit or delete migration rows in place, and do not restore an unverified backup.

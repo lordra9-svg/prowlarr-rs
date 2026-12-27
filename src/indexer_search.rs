@@ -73,7 +73,9 @@ pub fn build_search_url(
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("t", "search");
-        pairs.append_pair("q", query);
+        if !query.is_empty() {
+            pairs.append_pair("q", query);
+        }
         pairs.append_pair("apikey", &indexer.api_key);
         pairs.append_pair("extended", "1");
         pairs.append_pair("limit", &limit);
@@ -724,6 +726,16 @@ mod tests {
         assert!(!pairs.contains_key("cat"));
         assert!(!pairs.contains_key("offset"));
         assert_eq!(pairs.get("limit").map(String::as_str), Some("1000"));
+    }
+
+    #[test]
+    fn omits_query_parameter_for_recent_feed_requests() {
+        let url = build_search_url(&indexer(), "", 100, 0, &[5000]).unwrap();
+        let parsed = url::Url::parse(&url).unwrap();
+        let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert!(!pairs.contains_key("q"));
+        assert_eq!(pairs.get("t").map(String::as_str), Some("search"));
+        assert_eq!(pairs.get("cat").map(String::as_str), Some("5000"));
     }
 
     #[test]
