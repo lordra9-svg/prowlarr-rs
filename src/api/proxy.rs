@@ -147,21 +147,27 @@ pub async fn download(
 
     match state.indexers.download(&indexer, link).await {
         Ok(file) => {
+            let (content_type, extension) = if indexer.protocol == "torrent" {
+                ("application/x-bittorrent", "torrent")
+            } else {
+                ("application/x-nzb", "nzb")
+            };
+            let disposition = format!(
+                "attachment; filename=\"prowlarr-{}.{extension}\"",
+                indexer.id
+            );
             let mut response = (StatusCode::OK, file.bytes).into_response();
-            let content_type = HeaderValue::from_str(&file.content_type)
-                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
-            response
-                .headers_mut()
-                .insert(header::CONTENT_TYPE, content_type);
-            if let Some(disposition) = file
-                .content_disposition
-                .as_deref()
-                .and_then(|value| HeaderValue::from_str(value).ok())
-            {
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_DISPOSITION, disposition);
-            }
+            let headers = response.headers_mut();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_str(&disposition)
+                    .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+            );
+            headers.insert(
+                "x-content-type-options",
+                HeaderValue::from_static("nosniff"),
+            );
             response
         }
         Err(error) => proxy_error(error),

@@ -153,7 +153,7 @@ async fn fetch_xml(client: &reqwest::Client, url: &str) -> Result<String, String
     String::from_utf8(bytes).map_err(|_| "indexer response is not valid UTF-8".to_string())
 }
 
-fn request_error(error: reqwest::Error) -> String {
+pub(crate) fn request_error(error: reqwest::Error) -> String {
     if error.is_timeout() {
         "request timed out".to_string()
     } else if error.is_connect() {
