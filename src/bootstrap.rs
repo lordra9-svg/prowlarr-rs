@@ -3,13 +3,15 @@ use std::sync::Arc;
 use sqlx::SqlitePool;
 use time::OffsetDateTime;
 
+use crate::repositories::AppIndexerMapRepository;
 use crate::repositories::ApplicationRepository;
 use crate::repositories::IndexerRepository;
 use crate::repositories::auth::AuthRepository;
 use crate::repositories::sqlite::{
-    SqliteApplicationRepository, SqliteAuthRepository, SqliteIndexerRepository,
+    SqliteAppIndexerMapRepository, SqliteApplicationRepository, SqliteAuthRepository,
+    SqliteIndexerRepository,
 };
-use crate::services::{ApplicationService, AuthService, IndexerService};
+use crate::services::{ApplicationService, ApplicationSyncService, AuthService, IndexerService};
 use crate::state::AppState;
 
 pub async fn sqlite_state(
@@ -26,15 +28,24 @@ pub async fn sqlite_state(
         Arc::new(SqliteIndexerRepository::new(pool.clone()));
     let application_repository: Arc<dyn ApplicationRepository> =
         Arc::new(SqliteApplicationRepository::new(pool.clone()));
+    let mapping_repository: Arc<dyn AppIndexerMapRepository> =
+        Arc::new(SqliteAppIndexerMapRepository::new(pool.clone()));
     let auth_repository: Arc<dyn AuthRepository> = Arc::new(SqliteAuthRepository::new(pool));
 
-    let indexers = Arc::new(IndexerService::new(indexer_repository));
-    let applications = Arc::new(ApplicationService::new(application_repository));
+    let indexers = Arc::new(IndexerService::new(indexer_repository.clone()));
+    let applications = Arc::new(ApplicationService::new(application_repository.clone()));
     let auth = Arc::new(AuthService::new(auth_repository, api_key, secure_cookies));
+    let application_sync = Arc::new(ApplicationSyncService::new(
+        application_repository,
+        indexer_repository,
+        mapping_repository,
+        auth.clone(),
+    ));
 
     AppState::new(
         indexers,
         applications,
+        application_sync,
         auth,
         OffsetDateTime::now_utc(),
         migration_version,

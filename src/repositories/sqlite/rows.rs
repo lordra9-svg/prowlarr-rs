@@ -1,6 +1,6 @@
 use sqlx::FromRow;
 
-use crate::models::{Application, Indexer};
+use crate::models::{AppIndexerMap, Application, Indexer};
 
 #[derive(FromRow)]
 pub struct UserRow {
@@ -23,6 +23,7 @@ pub struct IndexerRow {
     pub enable: bool,
     pub priority: i32,
     pub app_profile_id: i64,
+    pub tags: String,
     pub added: String,
     pub created_at: String,
     pub updated_at: String,
@@ -43,6 +44,27 @@ pub struct ApplicationRow {
     pub added: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(FromRow)]
+pub struct AppIndexerMapRow {
+    pub id: i64,
+    pub app_id: i64,
+    pub indexer_id: i64,
+    pub remote_indexer_id: i64,
+    pub remote_indexer_name: String,
+}
+
+impl From<AppIndexerMapRow> for AppIndexerMap {
+    fn from(row: AppIndexerMapRow) -> Self {
+        Self {
+            id: row.id,
+            app_id: row.app_id,
+            indexer_id: row.indexer_id,
+            remote_indexer_id: row.remote_indexer_id,
+            remote_indexer_name: row.remote_indexer_name,
+        }
+    }
 }
 
 impl From<ApplicationRow> for Application {
@@ -79,6 +101,7 @@ impl From<IndexerRow> for Indexer {
             enable: row.enable,
             priority: row.priority,
             app_profile_id: row.app_profile_id,
+            tags: serde_json::from_str(&row.tags).unwrap_or_default(),
             added: row.added,
             created_at: row.created_at,
             updated_at: row.updated_at,

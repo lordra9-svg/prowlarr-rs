@@ -20,6 +20,7 @@ pub struct IndexerInput {
     pub enable: Option<bool>,
     pub priority: Option<i32>,
     pub app_profile_id: Option<i64>,
+    pub tags: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -28,6 +29,13 @@ pub struct IndexerTestResult {
     pub valid: bool,
     pub tested: bool,
     pub message: String,
+}
+
+#[derive(Debug)]
+pub struct DownloadFile {
+    pub content_type: String,
+    pub content_disposition: Option<String>,
+    pub bytes: Vec<u8>,
 }
 
 pub struct IndexerService {
@@ -110,6 +118,7 @@ impl IndexerService {
             enable: input.enable.unwrap_or(existing.enable),
             priority: input.priority.unwrap_or(existing.priority),
             app_profile_id: input.app_profile_id.unwrap_or(existing.app_profile_id),
+            tags: input.tags.unwrap_or(existing.tags),
         };
         let fields = validate(resolved)?;
         if destination_changed && !key_supplied {
@@ -168,6 +177,7 @@ impl IndexerService {
             enable: fields.enable,
             priority: fields.priority,
             app_profile_id: fields.app_profile_id,
+            tags: fields.tags.clone(),
             added: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -205,6 +215,89 @@ impl IndexerService {
                 format!("Could not connect to indexer: {error}"),
             )])),
         }
+    }
+
+    /// Fetch a release download from the indexer while keeping the upstream request on the
+    /// indexer's own origin so the proxy cannot be used as an arbitrary outbound fetcher.
+    pub async fn download(
+        &self,
+        indexer: &Indexer,
+        link: &str,
+    ) -> Result<DownloadFile, ServiceError> {
+        let requested = url::Url::parse(link).map_err(|_| {
+            ServiceError::BadRequest("download link is not a valid URL".to_string())
+        })?;
+        if !matches!(requested.scheme(), "http" | "https")
+            || requested.host_str().is_none()
+            || !requested.username().is_empty()
+            || requested.password().is_some()
+        {
+            return Err(ServiceError::BadRequest(
+                "download link must be an http(s) URL without embedded credentials".to_string(),
+            ));
+        }
+        let base = url::Url::parse(&indexer.base_url)
+            .map_err(|_| ServiceError::BadGateway("indexer base URL is not valid".to_string()))?;
+        let same_origin = requested.scheme() == base.scheme()
+            && requested.host_str() == base.host_str()
+            && requested.port_or_known_default() == base.port_or_known_default();
+        if !same_origin {
+            return Err(ServiceError::BadRequest(
+                "download link must use the indexer's origin".to_string(),
+            ));
+        }
+
+        let mut response = self.client.get(requested).send().await.map_err(|error| {
+            tracing::warn!(%error, "indexer download request failed");
+            ServiceError::BadGateway("download request failed".to_string())
+        })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ServiceError::BadGateway(format!(
+                "indexer download returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_DOWNLOAD_BYTES as u64)
+        {
+            return Err(ServiceError::BadGateway(
+                "indexer download was too large".to_string(),
+            ));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty() && value.len() <= 255)
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let content_disposition = response
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty() && value.len() <= 512)
+            .map(str::to_string);
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            tracing::warn!(%error, "indexer download stream failed");
+            ServiceError::BadGateway("could not read indexer download".to_string())
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+                return Err(ServiceError::BadGateway(
+                    "indexer download was too large".to_string(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        Ok(DownloadFile {
+            content_type,
+            content_disposition,
+            bytes,
+        })
     }
 
     /// Search the selected enabled Newznab/Torznab indexers.
@@ -375,6 +468,7 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
         enable: input.enable.unwrap_or(true),
         priority: input.priority.unwrap_or(25),
         app_profile_id: input.app_profile_id.unwrap_or(1),
+        tags: input.tags.unwrap_or_default(),
     };
     if is_masked_secret(&resolved.api_key) {
         return Err(ServiceError::Validation(vec![ValidationError::new(
@@ -388,6 +482,7 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
 const SEARCH_CONCURRENCY: usize = 4;
 const TEST_CONCURRENCY: usize = 2;
 const MAX_AGGREGATE_RESULTS: usize = 5000;
+const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const SEARCH_SLOT_WAIT: Duration = Duration::from_secs(30);
 
 struct ResolvedFields {
@@ -400,6 +495,7 @@ struct ResolvedFields {
     enable: bool,
     priority: i32,
     app_profile_id: i64,
+    tags: Vec<i32>,
 }
 
 fn validate(input: ResolvedFields) -> Result<IndexerFields, ServiceError> {
@@ -500,6 +596,18 @@ fn validate(input: ResolvedFields) -> Result<IndexerFields, ServiceError> {
         categories.dedup();
     }
 
+    let mut tags = input.tags;
+    if tags.iter().any(|tag| *tag < 0) {
+        errors.push(ValidationError::new(
+            "tags",
+            "Tags must be non-negative integers",
+        ));
+        tags.clear();
+    } else {
+        tags.sort_unstable();
+        tags.dedup();
+    }
+
     if input.priority < 1 || input.priority > 100 {
         errors.push(ValidationError::new(
             "priority",
@@ -528,6 +636,7 @@ fn validate(input: ResolvedFields) -> Result<IndexerFields, ServiceError> {
         enable: input.enable,
         priority: input.priority,
         app_profile_id: input.app_profile_id,
+        tags,
     })
 }
 

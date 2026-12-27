@@ -676,6 +676,7 @@ mod tests {
             enable: true,
             priority: 25,
             app_profile_id: 1,
+            tags: Vec::new(),
             added: String::new(),
             created_at: String::new(),
             updated_at: String::new(),

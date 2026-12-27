@@ -1,8 +1,10 @@
+mod app_indexer_maps;
 mod applications;
 mod auth;
 mod indexers;
 mod rows;
 
+pub use app_indexer_maps::SqliteAppIndexerMapRepository;
 pub use applications::SqliteApplicationRepository;
 pub use auth::SqliteAuthRepository;
 pub use indexers::SqliteIndexerRepository;

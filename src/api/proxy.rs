@@ -1,0 +1,307 @@
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+use crate::AppState;
+use crate::indexer_proxy;
+use crate::models::Indexer;
+use crate::services::ServiceError;
+
+pub async fn newznab(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let api_key = match authorize(&state, &headers, &params).await {
+        Ok(api_key) => api_key,
+        Err(response) => return response,
+    };
+    let indexer = match enabled_indexer(&state, id).await {
+        Ok(indexer) => indexer,
+        Err(response) => return response,
+    };
+
+    let Some(request_type) = params
+        .get("t")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    else {
+        return xml_response(
+            StatusCode::BAD_REQUEST,
+            indexer_proxy::error_xml(200, "Missing parameter (t)"),
+        );
+    };
+
+    match request_type {
+        "caps" => xml_response(StatusCode::OK, indexer_proxy::caps_xml(&indexer)),
+        "search" | "tvsearch" | "movie" | "music" | "book" => {
+            let query = ["q", "artist", "author", "album", "title"]
+                .iter()
+                .find_map(|key| {
+                    params
+                        .get(*key)
+                        .map(|value| value.trim())
+                        .filter(|value| !value.is_empty())
+                });
+            let Some(query) = query else {
+                return xml_response(
+                    StatusCode::BAD_REQUEST,
+                    indexer_proxy::error_xml(201, "Missing parameter (q)"),
+                );
+            };
+
+            let limit = match params.get("limit") {
+                Some(raw) => match raw.trim().parse::<u32>() {
+                    Ok(limit) if (1..=1000).contains(&limit) => limit,
+                    _ => {
+                        return xml_response(
+                            StatusCode::BAD_REQUEST,
+                            indexer_proxy::error_xml(201, "Incorrect parameter (limit)"),
+                        );
+                    }
+                },
+                None => 100,
+            };
+            let offset = match params.get("offset") {
+                Some(raw) => match raw.trim().parse::<u32>() {
+                    Ok(offset) if offset <= 100_000 => offset,
+                    _ => {
+                        return xml_response(
+                            StatusCode::BAD_REQUEST,
+                            indexer_proxy::error_xml(201, "Incorrect parameter (offset)"),
+                        );
+                    }
+                },
+                None => 0,
+            };
+            let requested_categories = match params.get("cat") {
+                Some(raw) => match parse_categories(raw) {
+                    Some(categories) => categories,
+                    None => {
+                        return xml_response(
+                            StatusCode::BAD_REQUEST,
+                            indexer_proxy::error_xml(201, "Incorrect parameter (cat)"),
+                        );
+                    }
+                },
+                None => Vec::new(),
+            };
+
+            let id_list = id.to_string();
+            let result = state
+                .indexers
+                .search(Some(query), Some(&id_list), Some(limit), Some(offset))
+                .await;
+            match result {
+                Ok(releases) => {
+                    let releases = releases
+                        .into_iter()
+                        .filter(|release| {
+                            indexer_proxy::matches_categories(release, &requested_categories)
+                        })
+                        .collect::<Vec<_>>();
+                    let proxy_base = proxy_base_url(&headers).unwrap_or_default();
+                    xml_response(
+                        StatusCode::OK,
+                        indexer_proxy::releases_xml(&indexer, &releases, &proxy_base, &api_key),
+                    )
+                }
+                Err(error) => proxy_error(error),
+            }
+        }
+        other => xml_response(
+            StatusCode::BAD_REQUEST,
+            indexer_proxy::error_xml(202, &format!("No such function ({other})")),
+        ),
+    }
+}
+
+pub async fn download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let _api_key = match authorize(&state, &headers, &params).await {
+        Ok(api_key) => api_key,
+        Err(response) => return response,
+    };
+    let indexer = match enabled_indexer(&state, id).await {
+        Ok(indexer) => indexer,
+        Err(response) => return response,
+    };
+    let Some(link) = params
+        .get("link")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return xml_response(
+            StatusCode::BAD_REQUEST,
+            indexer_proxy::error_xml(201, "Missing parameter (link)"),
+        );
+    };
+
+    match state.indexers.download(&indexer, link).await {
+        Ok(file) => {
+            let mut response = (StatusCode::OK, file.bytes).into_response();
+            let content_type = HeaderValue::from_str(&file.content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+            response
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, content_type);
+            if let Some(disposition) = file
+                .content_disposition
+                .as_deref()
+                .and_then(|value| HeaderValue::from_str(value).ok())
+            {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_DISPOSITION, disposition);
+            }
+            response
+        }
+        Err(error) => proxy_error(error),
+    }
+}
+
+fn api_key<'a>(headers: &'a HeaderMap, params: &'a HashMap<String, String>) -> Option<&'a str> {
+    params
+        .get("apikey")
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty())
+        })
+}
+
+async fn authorize(
+    state: &AppState,
+    headers: &HeaderMap,
+    params: &HashMap<String, String>,
+) -> Result<String, Response> {
+    let Some(provided) = api_key(headers, params) else {
+        return Err(unauthorized());
+    };
+    match state.auth.authenticate_api_key(provided).await {
+        Ok(true) => Ok(provided.to_string()),
+        Ok(false) => Err(unauthorized()),
+        Err(_) => Err(xml_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            indexer_proxy::error_xml(900, "Authentication unavailable"),
+        )),
+    }
+}
+
+async fn enabled_indexer(state: &AppState, id: i64) -> Result<Indexer, Response> {
+    let indexer = match state.indexers.get(id).await {
+        Ok(indexer) => indexer,
+        Err(ServiceError::NotFound(_)) => {
+            return Err(xml_response(
+                StatusCode::NOT_FOUND,
+                indexer_proxy::error_xml(100, "Indexer Not Found"),
+            ));
+        }
+        Err(_) => {
+            return Err(xml_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                indexer_proxy::error_xml(900, "Could not load indexer"),
+            ));
+        }
+    };
+    if !indexer.enable {
+        return Err(xml_response(
+            StatusCode::GONE,
+            indexer_proxy::error_xml(410, "Indexer is disabled"),
+        ));
+    }
+    Ok(indexer)
+}
+
+fn proxy_base_url(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get(header::HOST)?.to_str().ok()?.trim();
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|character| {
+            character.is_whitespace() || matches!(character, '/' | '\\' | '@' | '?' | '#')
+        })
+    {
+        return None;
+    }
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .filter(|value| matches!(*value, "http" | "https"))
+        .unwrap_or("http");
+    Some(format!("{scheme}://{host}"))
+}
+
+fn parse_categories(raw: &str) -> Option<Vec<i32>> {
+    let mut categories = Vec::new();
+    for part in raw
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+    {
+        match part.parse::<i32>() {
+            Ok(value) if value >= 0 => categories.push(value),
+            _ => return None,
+        }
+    }
+    Some(categories)
+}
+
+fn unauthorized() -> Response {
+    xml_response(
+        StatusCode::UNAUTHORIZED,
+        indexer_proxy::error_xml(100, "Incorrect user credentials"),
+    )
+}
+
+fn proxy_error(error: ServiceError) -> Response {
+    match error {
+        ServiceError::Validation(errors) => {
+            let message = errors
+                .first()
+                .map(|error| error.error_message.clone())
+                .unwrap_or_else(|| "Invalid search request".to_string());
+            xml_response(
+                StatusCode::BAD_REQUEST,
+                indexer_proxy::error_xml(201, &message),
+            )
+        }
+        ServiceError::BadRequest(message) => xml_response(
+            StatusCode::BAD_REQUEST,
+            indexer_proxy::error_xml(201, &message),
+        ),
+        ServiceError::BadGateway(message) => xml_response(
+            StatusCode::BAD_GATEWAY,
+            indexer_proxy::error_xml(900, &message),
+        ),
+        ServiceError::NotFound(_) => xml_response(
+            StatusCode::NOT_FOUND,
+            indexer_proxy::error_xml(100, "Indexer Not Found"),
+        ),
+        _ => xml_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            indexer_proxy::error_xml(900, "Search failed"),
+        ),
+    }
+}
+
+fn xml_response(status: StatusCode, body: String) -> Response {
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}

@@ -21,7 +21,7 @@ impl IndexerRepository for SqliteIndexerRepository {
     async fn list(&self) -> Result<Vec<Indexer>, RepositoryError> {
         let rows = sqlx::query_as::<_, IndexerRow>(
             "SELECT id, version, name, implementation, protocol, base_url, api_key, categories, enable,
-                    priority, app_profile_id, added, created_at, updated_at
+                    priority, app_profile_id, tags, added, created_at, updated_at
              FROM indexer ORDER BY name COLLATE NOCASE, id",
         )
         .fetch_all(&self.pool)
@@ -34,7 +34,7 @@ impl IndexerRepository for SqliteIndexerRepository {
     async fn get(&self, id: i64) -> Result<Option<Indexer>, RepositoryError> {
         let row = sqlx::query_as::<_, IndexerRow>(
             "SELECT id, version, name, implementation, protocol, base_url, api_key, categories, enable,
-                    priority, app_profile_id, added, created_at, updated_at
+                    priority, app_profile_id, tags, added, created_at, updated_at
              FROM indexer WHERE id = ?",
         )
         .bind(id)
@@ -54,13 +54,14 @@ impl IndexerRepository for SqliteIndexerRepository {
     ) -> Result<Indexer, RepositoryError> {
         let categories =
             serde_json::to_string(&fields.categories).unwrap_or_else(|_| "[]".to_string());
+        let tags = serde_json::to_string(&fields.tags).unwrap_or_else(|_| "[]".to_string());
         let row = sqlx::query_as::<_, IndexerRow>(
             "INSERT INTO indexer
                 (name, implementation, protocol, base_url, api_key, categories, enable,
-                 priority, app_profile_id, added, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 priority, app_profile_id, tags, added, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              RETURNING id, version, name, implementation, protocol, base_url, api_key, categories, enable,
-                       priority, app_profile_id, added, created_at, updated_at",
+                       priority, app_profile_id, tags, added, created_at, updated_at",
         )
         .bind(fields.name)
         .bind(fields.implementation)
@@ -71,6 +72,7 @@ impl IndexerRepository for SqliteIndexerRepository {
         .bind(fields.enable)
         .bind(fields.priority)
         .bind(fields.app_profile_id)
+        .bind(tags)
         .bind(added)
         .bind(created_at)
         .bind(updated_at)
@@ -90,14 +92,15 @@ impl IndexerRepository for SqliteIndexerRepository {
     ) -> Result<Option<Indexer>, RepositoryError> {
         let categories =
             serde_json::to_string(&fields.categories).unwrap_or_else(|_| "[]".to_string());
+        let tags = serde_json::to_string(&fields.tags).unwrap_or_else(|_| "[]".to_string());
         let row = sqlx::query_as::<_, IndexerRow>(
             "UPDATE indexer
              SET name = ?, implementation = ?, protocol = ?, base_url = ?, api_key = ?,
-                 categories = ?, enable = ?, priority = ?, app_profile_id = ?, updated_at = ?,
-                 version = version + 1
+                 categories = ?, enable = ?, priority = ?, app_profile_id = ?, tags = ?,
+                 updated_at = ?, version = version + 1
              WHERE id = ? AND version = ?
              RETURNING id, version, name, implementation, protocol, base_url, api_key, categories, enable,
-                       priority, app_profile_id, added, created_at, updated_at",
+                       priority, app_profile_id, tags, added, created_at, updated_at",
         )
         .bind(fields.name)
         .bind(fields.implementation)
@@ -108,6 +111,7 @@ impl IndexerRepository for SqliteIndexerRepository {
         .bind(fields.enable)
         .bind(fields.priority)
         .bind(fields.app_profile_id)
+        .bind(tags)
         .bind(updated_at)
         .bind(id)
         .bind(expected_version)

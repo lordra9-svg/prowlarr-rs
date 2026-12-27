@@ -8,19 +8,20 @@ The public API targets Prowlarr's `/api/v1` base path. Implemented in this basel
 - `GET /health`
 - First-run auth under `/api/v1/auth`: `status`, `setup`, `login`, `logout`, `me`
 - `GET /api/v1/system/status` with the Servarr `SystemResource` shape
-- Indexer CRUD: `GET/POST /api/v1/indexer`, `GET/PUT/DELETE /api/v1/indexer/{id}`
+- Indexer CRUD: `GET/POST /api/v1/indexer`, `GET/PUT/DELETE /api/v1/indexer/{id}` (including tags and categories)
 - `GET /api/v1/indexer/schema` and `POST /api/v1/indexer/test` (configuration validation + remote caps check)
 - `GET /api/v1/search` with query/indexer/limit/offset validation
 - Newznab/Torznab HTTP search transport with RSS/XML release parsing (size, categories, seeders/leechers, magnet links, publish date and download/info URLs)
 - Partial search results when one indexer fails; 502 when all selected indexers fail
 - Application profiles for Radarr/Sonarr/Lidarr/Readarr: `GET/POST /api/v1/applications`, `GET/PUT/DELETE /api/v1/applications/{id}`, `GET /api/v1/applications/schema`, and `POST /api/v1/applications/test` (connection test against the remote native system-status endpoint; masked keys and re-key on base URL change)
+- Application sync push: `POST /api/v1/applications/sync` (optional `{"forceSync": true}`) pushes enabled Newznab/Torznab indexers to saved application profiles using `syncLevel` (`addOnly`/`fullSync`), tag intersections and category filters, tracks remote ids in `app_indexer_map`, and removes remote indexers on full sync when a local indexer is deleted or no longer matches
+- Per-indexer Newznab/Torznab proxy at `GET /{id}/api` and `GET /api/v1/indexer/{id}/newznab` with `t=caps` and `t=search|tvsearch|movie|music|book` (query `apikey` or `X-Api-Key`); RSS links and enclosures point at the same-origin download proxy `GET /{id}/download?link=...&apikey=...`, which only fetches URLs from the configured indexer's origin and caps downloads at 64 MiB
 - SQLite storage with SQLx migrations, Argon2id passwords, hashed sessions, API-key auth
 
 Planned next:
 
 - Cardigann definitions and definition updates
-- Application sync push (push configured indexers to saved application profiles)
-- Proxy and FlareSolverr support, health checks, indexer backoff
+- FlareSolverr support, health checks, indexer backoff and scheduled sync commands
 - Shared core extraction into a multi-app workspace and unified media app
 
 ## Run
@@ -43,7 +44,7 @@ On a fresh database call `POST /api/v1/auth/setup` once to create the first admi
 
 ## Indexer URL and credential notes
 
-Newznab/Torznab API keys are sent as the `apikey` query parameter, as those protocols require.
+Newznab/Torznab API keys are sent as the `apikey` query parameter, as those protocols require. Synced applications authenticate to the Prowlarr proxy with the Prowlarr API key configured on the application profile, while Prowlarr uses each application profile's own API key when pushing indexers to the remote app.
 Use `https://` for remote indexers; plain `http://` is allowed for trusted local endpoints but
 sends the key unencrypted on the network. Indexer requests disable automatic `Referer` headers
 and only follow redirects to the same scheme, host and port. Changing an indexer's base URL
@@ -80,6 +81,8 @@ commits, stop the new server first, then restore the snapshot that matches how i
   `db`, `-wal` and `-shm` files *before* restoring the saved set, then copy the saved database
   **and saved WAL** (and `-shm` if present) back together. Do not delete the restored WAL; it may
   hold committed transactions. Verify with `PRAGMA integrity_check;`.
+
+Migration `0006` is additive: it adds `tags` to indexers (default empty) and creates the `app_indexer_map` table for sync state, so existing indexer credentials are preserved. Applications with no tags continue to sync all matching indexers.
 
 Then start the old binary. The old binary otherwise rejects the newer `_sqlx_migrations` ledger.
 Never edit or delete migration rows in place, and do not restore an unverified backup.

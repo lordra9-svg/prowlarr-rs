@@ -12,7 +12,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["macros"] }
 quick-xml = "0.41"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-time = { version = "0.3", features = ["formatting"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 servarr-auth = { git = "https://github.com/lordra9-svg/servarr-core-rs", rev = "d5cfc48e62d8193076738f004628854faf05847d" }
