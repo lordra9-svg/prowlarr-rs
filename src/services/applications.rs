@@ -13,6 +13,7 @@ use crate::repositories::{ApplicationFields, ApplicationRepository, RepositoryEr
 
 #[derive(Debug, Clone, Default)]
 pub struct ApplicationInput {
+    pub id: Option<i64>,
     pub name: Option<String>,
     pub implementation: Option<String>,
     pub base_url: Option<String>,
@@ -149,7 +150,48 @@ impl ApplicationService {
         &self,
         input: ApplicationInput,
     ) -> Result<ApplicationTestResult, ServiceError> {
-        let fields = validate_create(input)?;
+        let resolved = match input.id {
+            Some(id) => {
+                let existing = self.get(id).await?;
+                let destination = input
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|value| value.trim_end_matches('/'))
+                    .unwrap_or(existing.base_url.as_str())
+                    .to_string();
+                let destination_changed = destination != existing.base_url;
+                let key_supplied = input
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|value| !value.is_empty() && !is_masked_secret(value));
+                if destination_changed && !key_supplied {
+                    return Err(ServiceError::Validation(vec![ValidationError::new(
+                        "apiKey",
+                        "Enter the API key again when changing the base URL",
+                    )]));
+                }
+                let api_key = match input.api_key {
+                    Some(value) if is_masked_secret(value.trim()) => existing.api_key.clone(),
+                    Some(value) if !value.trim().is_empty() => value,
+                    _ => existing.api_key.clone(),
+                };
+                ApplicationInput {
+                    id: None,
+                    name: input.name.or(Some(existing.name)),
+                    implementation: input.implementation.or(Some(existing.implementation)),
+                    base_url: Some(destination),
+                    api_key: Some(api_key),
+                    prowlarr_url: input.prowlarr_url.or(Some(existing.prowlarr_url)),
+                    sync_level: input.sync_level.or(Some(existing.sync_level)),
+                    sync_categories: input.sync_categories.or(Some(existing.sync_categories)),
+                    tags: input.tags.or(Some(existing.tags)),
+                }
+            }
+            None => input,
+        };
+        let fields = validate_create(resolved)?;
         let application = Application {
             id: 0,
             version: 0,
@@ -452,6 +494,7 @@ mod tests {
 
     fn base_input() -> ApplicationInput {
         ApplicationInput {
+            id: None,
             name: Some("Radarr".to_string()),
             implementation: Some("radarr".to_string()),
             base_url: Some("http://localhost:7878/".to_string()),

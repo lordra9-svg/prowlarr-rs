@@ -1315,3 +1315,95 @@ async fn application_connection_test_checks_remote_status_endpoint() {
                 .is_some_and(|message| message.contains("HTTP 401"))
     }));
 }
+
+#[tokio::test]
+async fn application_connection_test_reuses_saved_profile_fields() {
+    let mock_base =
+        start_mock_root(Router::new().route("/api/v3/system/status", get(application_status_mock)))
+            .await;
+    let app = test_app().await;
+
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Radarr Saved",
+                        "implementation": "Radarr",
+                        "baseUrl": mock_base,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let id = response_json(create).await["id"].as_i64().unwrap();
+
+    let saved = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "apiKey": "********"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let result = response_json(saved).await;
+    assert_eq!(result["valid"], true);
+    assert_eq!(result["tested"], true);
+
+    let moved = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "baseUrl": "http://other.example:7878",
+                        "apiKey": "********"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), StatusCode::BAD_REQUEST);
+    let moved_errors = response_json(moved).await;
+    assert!(moved_errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key again when changing the base URL"
+    }));
+
+    let missing = app
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id + 100,
+                        "apiKey": "********"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}

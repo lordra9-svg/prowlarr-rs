@@ -18,5 +18,5 @@ Implemented:
 - `GET /api/v1/applications`, `POST /api/v1/applications`
 - `GET /api/v1/applications/{id}`, `PUT /api/v1/applications/{id}`, `DELETE /api/v1/applications/{id}`
 - `GET /api/v1/applications/schema`
-- `POST /api/v1/applications/test` (validates a Radarr/Sonarr/Lidarr/Readarr application profile and checks the remote native `system/status` endpoint; API keys are masked in responses and retained on update unless explicitly replaced, and changing a saved profile's base URL requires an explicit API key)
+- `POST /api/v1/applications/test` (validates a Radarr/Sonarr/Lidarr/Readarr application profile and checks the remote native `system/status` endpoint; testing a saved profile may send its `id` with omitted fields or the masked key to reuse stored values; API keys are masked in responses and retained on update unless explicitly replaced, and changing a saved profile's base URL requires an explicit API key)
 - Application profiles store `name`, `implementation`, `baseUrl`, masked `apiKey`, `prowlarrUrl`, `syncLevel` (`disabled`, `addOnly`, `fullSync`), `syncCategories`, and `tags`, and return Prowlarr-shaped `fields` plus `implementationName`/`configContract`

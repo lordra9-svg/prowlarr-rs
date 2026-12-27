@@ -35,6 +35,7 @@ pub struct ApplicationInputDto {
 impl From<ApplicationInputDto> for ApplicationInput {
     fn from(input: ApplicationInputDto) -> Self {
         Self {
+            id: input.id,
             name: input.name,
             implementation: input.implementation,
             base_url: input.base_url,
