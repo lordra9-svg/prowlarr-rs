@@ -21,6 +21,24 @@ pub struct Indexer {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct Application {
+    pub id: i64,
+    pub version: i64,
+    pub name: String,
+    pub implementation: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub prowlarr_url: String,
+    pub sync_level: String,
+    pub sync_categories: Vec<i32>,
+    pub tags: Vec<i32>,
+    pub added: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Release {
     pub guid: String,
     pub title: String,

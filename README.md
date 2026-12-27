@@ -13,12 +13,13 @@ The public API targets Prowlarr's `/api/v1` base path. Implemented in this basel
 - `GET /api/v1/search` with query/indexer/limit/offset validation
 - Newznab/Torznab HTTP search transport with RSS/XML release parsing (size, categories, seeders/leechers, magnet links, publish date and download/info URLs)
 - Partial search results when one indexer fails; 502 when all selected indexers fail
+- Application profiles for Radarr/Sonarr/Lidarr/Readarr: `GET/POST /api/v1/applications`, `GET/PUT/DELETE /api/v1/applications/{id}`, `GET /api/v1/applications/schema`, and `POST /api/v1/applications/test` (connection test against the remote native system-status endpoint; masked keys and re-key on base URL change)
 - SQLite storage with SQLx migrations, Argon2id passwords, hashed sessions, API-key auth
 
 Planned next:
 
 - Cardigann definitions and definition updates
-- Application sync for Radarr/Sonarr/Lidarr/Readarr
+- Application sync push (push configured indexers to saved application profiles)
 - Proxy and FlareSolverr support, health checks, indexer backoff
 - Shared core extraction into a multi-app workspace and unified media app
 

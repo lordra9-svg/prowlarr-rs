@@ -190,7 +190,7 @@ async fn system_status_matches_prowlarr_v1_resource() {
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["databaseType"], "sqLite");
     assert_eq!(body["authentication"], "forms");
-    assert_eq!(body["migrationVersion"], 4);
+    assert_eq!(body["migrationVersion"], 5);
     assert_eq!(body["mode"], "console");
     assert_eq!(body["runtimeName"], "rust");
     assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
@@ -944,4 +944,924 @@ async fn auth_setup_login_and_protected_routes() {
         .await
         .unwrap();
     assert_eq!(api_key_response.status(), StatusCode::OK);
+}
+
+async fn start_mock_root(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock application");
+    let address = listener.local_addr().expect("mock address");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{address}")
+}
+
+async fn application_status_mock(headers: axum::http::HeaderMap) -> Response {
+    if headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        != Some("app-key")
+    {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    axum::Json(json!({
+        "appName": "Radarr",
+        "version": "5.0.0"
+    }))
+    .into_response()
+}
+
+async fn lidarr_status_mock(headers: axum::http::HeaderMap) -> Response {
+    if headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        != Some("app-key")
+    {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    axum::Json(json!({
+        "appName": "Lidarr",
+        "version": "2.0.0"
+    }))
+    .into_response()
+}
+
+async fn readarr_clone_status_mock(headers: axum::http::HeaderMap) -> Response {
+    if headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        != Some("app-key")
+    {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    axum::Json(json!({
+        "appName": "readarr-rs",
+        "version": "0.1.0"
+    }))
+    .into_response()
+}
+
+async fn application_status_missing_version_mock(headers: axum::http::HeaderMap) -> Response {
+    if headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        != Some("app-key")
+    {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    axum::Json(json!({
+        "appName": "Radarr"
+    }))
+    .into_response()
+}
+
+#[tokio::test]
+async fn application_crud_masks_secrets_and_validates_profiles() {
+    let app = test_app().await;
+
+    let masked_create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Radarr Main",
+                        "implementation": "radarr",
+                        "baseUrl": "http://radarr.example:7878/",
+                        "apiKey": "********",
+                        "prowlarrUrl": "http://prowlarr.example:9696/"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(masked_create.status(), StatusCode::BAD_REQUEST);
+    let masked_errors = response_json(masked_create).await;
+    assert!(masked_errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key; the masked value cannot be used"
+    }));
+
+    let create_response = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Radarr Main",
+                        "implementation": "radarr",
+                        "baseUrl": "http://radarr.example:7878/",
+                        "apiKey": "secret-key",
+                        "prowlarrUrl": "http://prowlarr.example:9696/",
+                        "syncLevel": "fullSync",
+                        "syncCategories": [5000, 2000, 2000],
+                        "tags": [3, 1, 1]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_response.status(), StatusCode::CREATED);
+    let location = create_response
+        .headers()
+        .get(header::LOCATION)
+        .expect("location header")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let application = response_json(create_response).await;
+    assert_eq!(application["name"], "Radarr Main");
+    assert_eq!(application["implementation"], "Radarr");
+    assert_eq!(application["implementationName"], "Radarr");
+    assert_eq!(application["configContract"], "RadarrSettings");
+    assert_eq!(application["syncLevel"], "fullSync");
+    assert_eq!(application["enable"], true);
+    assert_eq!(application["tags"], json!([1, 3]));
+    assert_eq!(application["fields"][0]["name"], "prowlarrUrl");
+    assert_eq!(
+        application["fields"][0]["value"],
+        "http://prowlarr.example:9696"
+    );
+    assert_eq!(application["fields"][1]["name"], "baseUrl");
+    assert_eq!(
+        application["fields"][1]["value"],
+        "http://radarr.example:7878"
+    );
+    assert_eq!(application["fields"][2]["name"], "apiKey");
+    assert_eq!(application["fields"][2]["value"], "********");
+    assert_eq!(application["fields"][3]["name"], "syncCategories");
+    assert_eq!(application["fields"][3]["value"], json!([2000, 5000]));
+    assert!(application.get("apiKey").is_none());
+    let id = application["id"].as_i64().unwrap();
+    assert_eq!(location, format!("/api/v1/applications/{id}"));
+
+    let list_response = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/applications")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_response.status(), StatusCode::OK);
+    let listed = response_json(list_response).await;
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], id);
+
+    let duplicate = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "radarr main",
+                        "implementation": "radarr",
+                        "baseUrl": "http://other.example:7878",
+                        "apiKey": "secret-key",
+                        "prowlarrUrl": "http://prowlarr.example:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+    let duplicate_errors = response_json(duplicate).await;
+    assert!(duplicate_errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "name"
+            && error["errorMessage"] == "An application with this name already exists"
+    }));
+
+    let update_without_key = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "syncLevel": "addOnly",
+                        "syncCategories": [2010]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_without_key.status(), StatusCode::ACCEPTED);
+    let updated = response_json(update_without_key).await;
+    assert_eq!(updated["name"], "Radarr Main");
+    assert_eq!(updated["syncLevel"], "addOnly");
+    assert_eq!(updated["fields"][2]["value"], "********");
+    assert_eq!(updated["fields"][3]["value"], json!([2010]));
+
+    let destination_without_key = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "baseUrl": "http://new-radarr.example:7878",
+                        "apiKey": "********"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(destination_without_key.status(), StatusCode::BAD_REQUEST);
+    let destination_errors = response_json(destination_without_key).await;
+    assert!(destination_errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key again when changing the base URL"
+    }));
+
+    let destination_with_key = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "baseUrl": "http://new-radarr.example:7878/",
+                        "apiKey": "new-secret-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(destination_with_key.status(), StatusCode::ACCEPTED);
+    let changed = response_json(destination_with_key).await;
+    assert_eq!(
+        changed["fields"][1]["value"],
+        "http://new-radarr.example:7878"
+    );
+    assert_eq!(changed["fields"][2]["value"], "********");
+
+    let schema_response = app
+        .clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri("/api/v1/applications/schema")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(schema_response.status(), StatusCode::OK);
+    let schema = response_json(schema_response).await;
+    let schema_array = schema.as_array().unwrap();
+    assert_eq!(schema_array.len(), 4);
+    assert!(schema_array.iter().any(|entry| {
+        entry["implementation"] == "Sonarr" && entry["configContract"] == "SonarrSettings"
+    }));
+
+    let invalid_response = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "",
+                        "implementation": "plex",
+                        "baseUrl": "ftp://example.com",
+                        "apiKey": "",
+                        "prowlarrUrl": "http://user:pass@example.com",
+                        "syncLevel": "sometimes",
+                        "syncCategories": [-1],
+                        "tags": [-5]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_response.status(), StatusCode::BAD_REQUEST);
+    let invalid = response_json(invalid_response).await;
+    let properties: Vec<&str> = invalid
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|error| error["propertyName"].as_str())
+        .collect();
+    for expected in [
+        "name",
+        "implementation",
+        "baseUrl",
+        "apiKey",
+        "prowlarrUrl",
+        "syncLevel",
+        "syncCategories",
+        "tags",
+    ] {
+        assert!(
+            properties.contains(&expected),
+            "missing validation for {expected}"
+        );
+    }
+
+    let delete_response = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!("/api/v1/applications/{id}")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_response.status(), StatusCode::OK);
+    let missing = app
+        .oneshot(
+            authed(Request::builder())
+                .uri(format!("/api/v1/applications/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn application_connection_test_checks_remote_status_endpoint() {
+    let mock_base =
+        start_mock_root(Router::new().route("/api/v3/system/status", get(application_status_mock)))
+            .await;
+    let app = test_app().await;
+
+    let success = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Radarr Test",
+                        "implementation": "Radarr",
+                        "baseUrl": mock_base,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(success.status(), StatusCode::OK);
+    let result = response_json(success).await;
+    assert_eq!(result["valid"], true);
+    assert_eq!(result["tested"], true);
+    assert_eq!(result["message"], "Connection successful");
+
+    let bad_key = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Radarr Test",
+                        "implementation": "radarr",
+                        "baseUrl": mock_base,
+                        "apiKey": "wrong-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_key.status(), StatusCode::BAD_REQUEST);
+    let failure = response_json(bad_key).await;
+    assert!(failure.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "baseUrl"
+            && error["errorMessage"]
+                .as_str()
+                .is_some_and(|message| message.contains("HTTP 401"))
+    }));
+}
+
+#[tokio::test]
+async fn application_connection_test_reuses_saved_profile_fields() {
+    let mock_base =
+        start_mock_root(Router::new().route("/api/v3/system/status", get(application_status_mock)))
+            .await;
+    let app = test_app().await;
+
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Radarr Saved",
+                        "implementation": "Radarr",
+                        "baseUrl": mock_base,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let id = response_json(create).await["id"].as_i64().unwrap();
+
+    let saved = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "apiKey": "********"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let result = response_json(saved).await;
+    assert_eq!(result["valid"], true);
+    assert_eq!(result["tested"], true);
+
+    for blank_key in ["", "   "] {
+        let blank = app
+            .clone()
+            .oneshot(
+                authed(Request::post("/api/v1/applications/test"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": id,
+                            "apiKey": blank_key
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blank.status(), StatusCode::BAD_REQUEST, "{blank_key:?}");
+        let blank_errors = response_json(blank).await;
+        assert!(blank_errors.as_array().unwrap().iter().any(|error| {
+            error["propertyName"] == "apiKey" && error["errorMessage"] == "API key is required"
+        }));
+    }
+
+    let unsaved = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": 0,
+                        "name": "Radarr Unsaved",
+                        "implementation": "Radarr",
+                        "baseUrl": mock_base,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsaved.status(), StatusCode::OK);
+
+    let negative = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": -1,
+                        "apiKey": "********"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(negative.status(), StatusCode::BAD_REQUEST);
+    let negative_errors = response_json(negative).await;
+    assert!(negative_errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "id"
+            && error["errorMessage"] == "Application id must not be negative"
+    }));
+
+    let moved = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "baseUrl": "http://other.example:7878",
+                        "apiKey": "********"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.status(), StatusCode::BAD_REQUEST);
+    let moved_errors = response_json(moved).await;
+    assert!(moved_errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "apiKey"
+            && error["errorMessage"] == "Enter the API key again when changing the base URL"
+    }));
+
+    let missing = app
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id + 100,
+                        "apiKey": "********"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn application_fields_input_round_trips_with_resource_shape() {
+    let app = test_app().await;
+
+    let create = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Sonarr Fields",
+                        "implementation": "Sonarr",
+                        "syncLevel": "addOnly",
+                        "tags": [2, 1],
+                        "fields": [
+                            {"name": "prowlarrUrl", "value": "http://prowlarr.example:9696/"},
+                            {"name": "baseUrl", "value": "http://sonarr.example:8989/"},
+                            {"name": "apiKey", "value": "secret-key"},
+                            {"name": "syncCategories", "value": [5000, 2000, 2000]},
+                            {"name": "ignored", "value": "x"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let created = response_json(create).await;
+    assert_eq!(
+        created["fields"][0]["value"],
+        "http://prowlarr.example:9696"
+    );
+    assert_eq!(created["fields"][1]["value"], "http://sonarr.example:8989");
+    assert_eq!(created["fields"][2]["value"], "********");
+    assert_eq!(created["fields"][3]["value"], json!([2000, 5000]));
+    assert_eq!(created["tags"], json!([1, 2]));
+    let id = created["id"].as_i64().unwrap();
+
+    let round_trip = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(created.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(round_trip.status(), StatusCode::ACCEPTED);
+    let round_tripped = response_json(round_trip).await;
+    assert_eq!(
+        round_tripped["fields"][1]["value"],
+        "http://sonarr.example:8989"
+    );
+    assert_eq!(round_tripped["fields"][3]["value"], json!([2000, 5000]));
+
+    let mut moved = created.clone();
+    moved["fields"][1]["value"] = json!("http://new-sonarr.example:8989");
+    let without_key = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(moved.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(without_key.status(), StatusCode::BAD_REQUEST);
+
+    moved["fields"][2]["value"] = json!("new-key");
+    let with_key = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(moved.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_key.status(), StatusCode::ACCEPTED);
+    let changed = response_json(with_key).await;
+    assert_eq!(
+        changed["fields"][1]["value"],
+        "http://new-sonarr.example:8989"
+    );
+    assert_eq!(changed["fields"][2]["value"], "********");
+
+    let invalid_fields = app
+        .oneshot(
+            authed(Request::post("/api/v1/applications"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Bad Fields",
+                        "implementation": "Sonarr",
+                        "fields": [
+                            {"name": "prowlarrUrl", "value": "http://prowlarr.example:9696"},
+                            {"name": "baseUrl", "value": "http://sonarr.example:8989"},
+                            {"name": "apiKey", "value": "secret-key"},
+                            {"name": "syncCategories", "value": ["bad"]}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(invalid_fields.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(invalid_fields).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "syncCategories"
+            && error["errorMessage"] == "syncCategories must be an array of integers"
+    }));
+}
+
+#[tokio::test]
+async fn application_connection_test_checks_remote_identity() {
+    let radarr_mock =
+        start_mock_root(Router::new().route("/api/v3/system/status", get(application_status_mock)))
+            .await;
+    let lidarr_mock =
+        start_mock_root(Router::new().route("/api/v1/system/status", get(lidarr_status_mock)))
+            .await;
+    let readarr_clone_mock = start_mock_root(
+        Router::new().route("/api/v1/system/status", get(readarr_clone_status_mock)),
+    )
+    .await;
+    let missing_version_mock = start_mock_root(Router::new().route(
+        "/api/v3/system/status",
+        get(application_status_missing_version_mock),
+    ))
+    .await;
+    let app = test_app().await;
+
+    let mismatch = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Sonarr Test",
+                        "implementation": "Sonarr",
+                        "baseUrl": radarr_mock,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(mismatch).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "baseUrl"
+            && error["errorMessage"]
+                .as_str()
+                .is_some_and(|message| message.contains("different application"))
+    }));
+
+    let lidarr = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Lidarr Test",
+                        "implementation": "Lidarr",
+                        "baseUrl": lidarr_mock,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lidarr.status(), StatusCode::OK);
+
+    let readarr_clone = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Readarr Clone Test",
+                        "implementation": "Readarr",
+                        "baseUrl": readarr_clone_mock,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(readarr_clone.status(), StatusCode::OK);
+
+    let missing_version = app
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Radarr Missing Version",
+                        "implementation": "Radarr",
+                        "baseUrl": missing_version_mock,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_version.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(missing_version).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "baseUrl"
+            && error["errorMessage"]
+                .as_str()
+                .is_some_and(|message| message.contains("missing version"))
+    }));
+}
+
+#[tokio::test]
+async fn application_update_rejects_duplicate_name() {
+    let app = test_app().await;
+    let create = |name: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                authed(Request::post("/api/v1/applications"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": name,
+                            "implementation": "Radarr",
+                            "baseUrl": "http://radarr.example:7878",
+                            "apiKey": "secret-key",
+                            "prowlarrUrl": "http://prowlarr.example:9696"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let first = create("First App").await;
+    assert_eq!(first.status(), StatusCode::CREATED);
+    let first_id = response_json(first).await["id"].as_i64().unwrap();
+    let second = create("Second App").await;
+    assert_eq!(second.status(), StatusCode::CREATED);
+
+    let duplicate = app
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{first_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"name":"second app"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::BAD_REQUEST);
+    let errors = response_json(duplicate).await;
+    assert!(errors.as_array().unwrap().iter().any(|error| {
+        error["propertyName"] == "name"
+            && error["errorMessage"] == "An application with this name already exists"
+    }));
+}
+
+#[tokio::test]
+async fn stale_application_version_is_not_overwritten() {
+    use prowlarr_rs::repositories::sqlite::SqliteApplicationRepository;
+    use prowlarr_rs::repositories::{ApplicationFields, ApplicationRepository};
+
+    let pool = db::connect_memory().await.expect("in-memory database");
+    let repository: std::sync::Arc<dyn ApplicationRepository> =
+        std::sync::Arc::new(SqliteApplicationRepository::new(pool));
+    let fields = |name: &str, sync_level: &str| ApplicationFields {
+        name: name.to_string(),
+        implementation: "Radarr".to_string(),
+        base_url: "http://radarr.example:7878".to_string(),
+        api_key: "secret-key".to_string(),
+        prowlarr_url: "http://prowlarr.example:9696".to_string(),
+        sync_level: sync_level.to_string(),
+        sync_categories: vec![2000],
+        tags: Vec::new(),
+    };
+    let created = repository
+        .create(
+            fields("Initial", "disabled"),
+            "now".to_string(),
+            "now".to_string(),
+            "now".to_string(),
+        )
+        .await
+        .unwrap();
+    let updated = repository
+        .update(
+            created.id,
+            fields("Updated", "fullSync"),
+            created.version,
+            "later".to_string(),
+        )
+        .await
+        .unwrap()
+        .expect("first update succeeds");
+    assert_eq!(updated.version, created.version + 1);
+    assert_eq!(updated.sync_level, "fullSync");
+
+    let stale = repository
+        .update(
+            created.id,
+            fields("Stale", "addOnly"),
+            created.version,
+            "stale".to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(stale.is_none());
+    let stored = repository
+        .get(created.id)
+        .await
+        .unwrap()
+        .expect("stored application");
+    assert_eq!(stored.name, "Updated");
+    assert_eq!(stored.sync_level, "fullSync");
 }
