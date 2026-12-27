@@ -150,9 +150,18 @@ impl ApplicationService {
         &self,
         input: ApplicationInput,
     ) -> Result<ApplicationTestResult, ServiceError> {
-        let resolved = match input.id {
-            Some(id) => {
-                let existing = self.get(id).await?;
+        let existing = match input.id {
+            Some(id) if id > 0 => Some(self.get(id).await?),
+            Some(id) if id < 0 => {
+                return Err(ServiceError::Validation(vec![ValidationError::new(
+                    "id",
+                    "Application id must not be negative",
+                )]));
+            }
+            _ => None,
+        };
+        let resolved = match existing {
+            Some(existing) => {
                 let destination = input
                     .base_url
                     .as_deref()
@@ -320,6 +329,11 @@ fn validate(input: ResolvedFields) -> Result<ApplicationFields, ServiceError> {
             "apiKey",
             "API key must not contain control characters",
         ));
+    } else if HeaderValue::from_str(api_key).is_err() {
+        errors.push(ValidationError::new(
+            "apiKey",
+            "API key must contain only visible ASCII characters",
+        ));
     }
 
     let sync_level = match input.sync_level.trim().to_ascii_lowercase().as_str() {
@@ -470,8 +484,23 @@ async fn test_application_connection(
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|_| "service returned invalid status response".to_string())?;
-    if !value.is_object() {
+    let Some(object) = value.as_object() else {
         return Err("service returned invalid status response".to_string());
+    };
+    let has_version = object
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|version| !version.trim().is_empty());
+    if !has_version {
+        return Err("service status response is missing version".to_string());
+    }
+    let app_name = object
+        .get("appName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if !app_name.eq_ignore_ascii_case(&application.implementation) {
+        return Err("service reported a different application".to_string());
     }
     Ok(())
 }
@@ -530,6 +559,17 @@ mod tests {
             panic!("expected validation errors");
         };
         assert!(errors.iter().any(|error| error.property_name == "apiKey"));
+
+        let mut input = base_input();
+        input.api_key = Some("sécret".to_string());
+        let error = validate_create(input).unwrap_err();
+        let ServiceError::Validation(errors) = error else {
+            panic!("expected validation errors");
+        };
+        assert!(errors.iter().any(|error| {
+            error.property_name == "apiKey"
+                && error.error_message == "API key must contain only visible ASCII characters"
+        }));
 
         let mut input = base_input();
         input.base_url = Some("ftp://example.com".to_string());

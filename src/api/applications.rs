@@ -2,6 +2,7 @@ use crate::AppState;
 use crate::api::application_resource::{ApplicationResource, application_schema};
 use crate::api::dto::ApplicationInputDto;
 use crate::error::ApiError;
+use crate::services::applications::ApplicationInput;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
@@ -28,7 +29,10 @@ pub async fn create(
     State(state): State<AppState>,
     Json(input): Json<ApplicationInputDto>,
 ) -> Result<Response, ApiError> {
-    let application = state.applications.create(input.into()).await?;
+    let application = state
+        .applications
+        .create(ApplicationInput::try_from(input)?)
+        .await?;
     let resource = ApplicationResource::from(&application);
     let location = format!("/api/v1/applications/{}", application.id);
 
@@ -45,7 +49,10 @@ pub async fn update(
     Path(id): Path<i64>,
     Json(input): Json<ApplicationInputDto>,
 ) -> Result<Response, ApiError> {
-    let application = state.applications.update(id, input.into()).await?;
+    let application = state
+        .applications
+        .update(id, ApplicationInput::try_from(input)?)
+        .await?;
     let resource = ApplicationResource::from(&application);
     let location = format!("/api/v1/applications/{}", application.id);
 
@@ -69,7 +76,12 @@ pub async fn test_config(
     State(state): State<AppState>,
     Json(input): Json<ApplicationInputDto>,
 ) -> Result<Json<crate::services::ApplicationTestResult>, ApiError> {
-    Ok(Json(state.applications.test_config(input.into()).await?))
+    Ok(Json(
+        state
+            .applications
+            .test_config(ApplicationInput::try_from(input)?)
+            .await?,
+    ))
 }
 
 pub async fn schema() -> Json<serde_json::Value> {
