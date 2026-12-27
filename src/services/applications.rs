@@ -499,7 +499,10 @@ async fn test_application_connection(
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .unwrap_or_default();
-    if !app_name.eq_ignore_ascii_case(&application.implementation) {
+    let clone_name = format!("{}-rs", application.implementation);
+    if !app_name.eq_ignore_ascii_case(&application.implementation)
+        && !app_name.eq_ignore_ascii_case(&clone_name)
+    {
         return Err("service reported a different application".to_string());
     }
     Ok(())

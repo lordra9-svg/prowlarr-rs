@@ -987,6 +987,21 @@ async fn lidarr_status_mock(headers: axum::http::HeaderMap) -> Response {
     .into_response()
 }
 
+async fn readarr_clone_status_mock(headers: axum::http::HeaderMap) -> Response {
+    if headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        != Some("app-key")
+    {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    axum::Json(json!({
+        "appName": "readarr-rs",
+        "version": "0.1.0"
+    }))
+    .into_response()
+}
+
 async fn application_status_missing_version_mock(headers: axum::http::HeaderMap) -> Response {
     if headers
         .get("x-api-key")
@@ -1611,6 +1626,10 @@ async fn application_connection_test_checks_remote_identity() {
     let lidarr_mock =
         start_mock_root(Router::new().route("/api/v1/system/status", get(lidarr_status_mock)))
             .await;
+    let readarr_clone_mock = start_mock_root(
+        Router::new().route("/api/v1/system/status", get(readarr_clone_status_mock)),
+    )
+    .await;
     let missing_version_mock = start_mock_root(Router::new().route(
         "/api/v3/system/status",
         get(application_status_missing_version_mock),
@@ -1666,6 +1685,27 @@ async fn application_connection_test_checks_remote_identity() {
         .await
         .unwrap();
     assert_eq!(lidarr.status(), StatusCode::OK);
+
+    let readarr_clone = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/applications/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Readarr Clone Test",
+                        "implementation": "Readarr",
+                        "baseUrl": readarr_clone_mock,
+                        "apiKey": "app-key",
+                        "prowlarrUrl": "http://localhost:9696"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(readarr_clone.status(), StatusCode::OK);
 
     let missing_version = app
         .oneshot(
