@@ -323,7 +323,7 @@ impl ApplicationSyncService {
                 .iter()
                 .find(|indexer| indexer.id == mapping.indexer_id);
             let should_remove = match indexer {
-                None => true,
+                None => application.sync_level == "fullSync",
                 Some(indexer) => {
                     application.sync_level == "fullSync"
                         && (!is_supported_indexer(indexer) || !tags_match(application, indexer))

@@ -33,8 +33,6 @@ pub struct IndexerTestResult {
 
 #[derive(Debug)]
 pub struct DownloadFile {
-    pub content_type: String,
-    pub content_disposition: Option<String>,
     pub bytes: Vec<u8>,
 }
 
@@ -248,7 +246,8 @@ impl IndexerService {
         }
 
         let mut response = self.client.get(requested).send().await.map_err(|error| {
-            tracing::warn!(%error, "indexer download request failed");
+            let reason = indexer_search::request_error(error);
+            tracing::warn!(indexer_id = indexer.id, %reason, "indexer download request failed");
             ServiceError::BadGateway("download request failed".to_string())
         })?;
         let status = response.status();
@@ -266,23 +265,10 @@ impl IndexerService {
                 "indexer download was too large".to_string(),
             ));
         }
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty() && value.len() <= 255)
-            .unwrap_or("application/octet-stream")
-            .to_string();
-        let content_disposition = response
-            .headers()
-            .get(reqwest::header::CONTENT_DISPOSITION)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty() && value.len() <= 512)
-            .map(str::to_string);
-
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|error| {
-            tracing::warn!(%error, "indexer download stream failed");
+            let reason = indexer_search::request_error(error);
+            tracing::warn!(indexer_id = indexer.id, %reason, "indexer download stream failed");
             ServiceError::BadGateway("could not read indexer download".to_string())
         })? {
             if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
@@ -293,11 +279,7 @@ impl IndexerService {
             bytes.extend_from_slice(&chunk);
         }
 
-        Ok(DownloadFile {
-            content_type,
-            content_disposition,
-            bytes,
-        })
+        Ok(DownloadFile { bytes })
     }
 
     /// Search the selected enabled Newznab/Torznab indexers.

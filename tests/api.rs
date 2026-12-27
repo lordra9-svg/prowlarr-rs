@@ -2452,6 +2452,17 @@ async fn application_sync_pushes_updates_removes_and_respects_tags() {
     assert_eq!(remainder[0]["name"], "NZB A (Prowlarr)");
     assert_eq!(remainder[0]["priority"], 17);
 
+    let add_only_again = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syncLevel":"addOnly"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_only_again.status(), StatusCode::ACCEPTED);
     let delete_indexer = app
         .clone()
         .oneshot(
@@ -2462,9 +2473,103 @@ async fn application_sync_pushes_updates_removes_and_respects_tags() {
         .await
         .unwrap();
     assert_eq!(delete_indexer.status(), StatusCode::OK);
+    let add_only_deleted = run_application_sync(&app, None).await;
+    let add_only_deleted_body = response_json(add_only_deleted).await;
+    assert_eq!(add_only_deleted_body["removed"], 0);
+    assert_eq!(remote.inner.lock().unwrap().indexers.len(), 1);
+
+    let full_again = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syncLevel":"fullSync"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_again.status(), StatusCode::ACCEPTED);
     let remove_deleted = run_application_sync(&app, None).await;
     let remove_deleted_body = response_json(remove_deleted).await;
     assert_eq!(remove_deleted_body["removed"], 1);
+    assert!(remote.inner.lock().unwrap().indexers.is_empty());
+}
+
+#[tokio::test]
+async fn application_sync_adopts_existing_remote_indexers_for_prowlarr_url() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB Adopt",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-adopt.example/api",
+            "apiKey": "secret-adopt",
+            "categories": [2000],
+            "priority": 10
+        }),
+    )
+    .await;
+    let indexer_id = indexer["id"].as_i64().unwrap();
+    {
+        let mut inner = remote.inner.lock().unwrap();
+        inner.indexers.push(json!({
+            "id": 91,
+            "name": "NZB Adopt (Prowlarr)",
+            "implementation": "Newznab",
+            "configContract": "NewznabSettings",
+            "enableRss": true,
+            "enableAutomaticSearch": true,
+            "enableInteractiveSearch": true,
+            "priority": 10,
+            "tags": [],
+            "fields": [
+                {"order": 0, "name": "baseUrl", "value": format!("http://localhost:9696/{indexer_id}/")},
+                {"order": 1, "name": "apiPath", "value": "/api"},
+                {"order": 2, "name": "apiKey", "value": "********"},
+                {"order": 3, "name": "categories", "value": [2000]}
+            ]
+        }));
+    }
+    create_full_application(
+        &app,
+        json!({
+            "name": "Adopt Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = response_json(first).await;
+    assert_eq!(first_body["added"], 0);
+    assert_eq!(first_body["updated"], 0);
+    {
+        let inner = remote.inner.lock().unwrap();
+        assert_eq!(inner.indexers.len(), 1);
+        assert_eq!(inner.indexers[0]["id"], 91);
+        assert!(inner.writes.is_empty());
+    }
+
+    let delete = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!("/api/v1/indexer/{indexer_id}")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete.status(), StatusCode::OK);
+    let removed = run_application_sync(&app, None).await;
+    let removed_body = response_json(removed).await;
+    assert_eq!(removed_body["removed"], 1);
     assert!(remote.inner.lock().unwrap().indexers.is_empty());
 }
 
@@ -2540,13 +2645,35 @@ async fn proxy_download_mock() -> Response {
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, "application/x-nzb"),
+            (header::CONTENT_TYPE, "text/html"),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"release.nzb\"",
+                "inline; filename=\"evil.html\"",
             ),
         ],
         "nzb-bytes",
+    )
+        .into_response()
+}
+
+async fn proxy_download_huge_mock() -> Response {
+    let chunk = vec![b'x'; 1024 * 1024];
+    let body = Body::from_stream(futures_util::stream::iter(
+        std::iter::repeat_n(chunk, 65).map(Ok::<_, std::io::Error>),
+    ));
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/x-nzb")],
+        body,
+    )
+        .into_response()
+}
+
+async fn proxy_download_redirect_mock() -> Response {
+    (
+        StatusCode::FOUND,
+        [(header::LOCATION, "https://evil.example/nzb/1")],
+        "",
     )
         .into_response()
 }
@@ -2557,7 +2684,9 @@ async fn proxy_download_fetches_same_origin_and_rejects_foreign_links() {
     let upstream = start_mock(
         Router::new()
             .route("/api", get(same_origin_newznab_mock))
-            .route("/nzb/1", get(proxy_download_mock)),
+            .route("/nzb/1", get(proxy_download_mock))
+            .route("/nzb/huge", get(proxy_download_huge_mock))
+            .route("/nzb/redirect", get(proxy_download_redirect_mock)),
     )
     .await;
     let origin = upstream.trim_end_matches("/api").to_string();
@@ -2609,10 +2738,37 @@ async fn proxy_download_fetches_same_origin_and_rejects_foreign_links() {
         "application/x-nzb"
     );
     assert_eq!(
-        download.headers().get(header::CONTENT_DISPOSITION).unwrap(),
-        "attachment; filename=\"release.nzb\""
+        download
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("attachment; filename=\"prowlarr-{id}.nzb\"")
+    );
+    assert_eq!(
+        download.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
     );
     assert_eq!(response_text(download).await, "nzb-bytes");
+
+    for path in ["huge", "redirect"] {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("link", &format!("{origin}/nzb/{path}"))
+            .append_pair("apikey", API_KEY)
+            .finish();
+        let failure = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/{id}/download?{encoded}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failure.status(), StatusCode::BAD_GATEWAY, "{path}");
+    }
 
     let alias = app
         .clone()

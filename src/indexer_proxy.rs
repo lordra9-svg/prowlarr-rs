@@ -86,8 +86,9 @@ pub fn releases_xml(
         let guid_leaks_download = matches!(
             release.download_url.as_deref(),
             Some(url) if url == release.guid
-        ) || (!indexer.api_key.is_empty()
-            && release.guid.contains(&indexer.api_key));
+        ) || sanitize_public_url(&release.guid, &indexer.api_key)
+            .as_deref()
+            != Some(release.guid.as_str());
         let guid = if guid_leaks_download {
             proxied_download
                 .clone()
@@ -99,21 +100,26 @@ pub fn releases_xml(
             "      <guid isPermaLink=\"false\">{}</guid>\n",
             escape_text(&guid)
         ));
+        let safe_info = release
+            .info_url
+            .as_deref()
+            .and_then(|url| sanitize_public_url(url, &indexer.api_key));
         let link = proxied_download
             .as_deref()
             .or(release.magnet_url.as_deref())
-            .or(release.info_url.as_deref());
+            .or(safe_info.as_deref());
         if let Some(link) = link {
             xml.push_str(&format!("      <link>{}</link>\n", escape_text(link)));
         }
-        if let Some(comments) = release
+        let comments = release
             .comment_url
             .as_deref()
-            .or(release.info_url.as_deref())
-        {
+            .and_then(|url| sanitize_public_url(url, &indexer.api_key))
+            .or(safe_info);
+        if let Some(comments) = comments {
             xml.push_str(&format!(
                 "      <comments>{}</comments>\n",
-                escape_text(comments)
+                escape_text(&comments)
             ));
         }
         if let Some(pub_date) = release.publish_date.as_deref().and_then(rss_date) {
@@ -174,6 +180,67 @@ fn fallback_guid(indexer_id: i64, value: &str) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("prowlarr-rs-{indexer_id}-{hash:016x}")
+}
+
+fn sanitize_public_url(value: &str, api_key: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || contains_secret(trimmed, api_key) {
+        return None;
+    }
+    let Ok(mut parsed) = url::Url::parse(trimmed) else {
+        return Some(trimmed.to_string());
+    };
+    if matches!(parsed.scheme(), "http" | "https")
+        && parsed
+            .query_pairs()
+            .any(|(name, _)| is_sensitive_query_name(&name))
+    {
+        let kept = parsed
+            .query_pairs()
+            .filter(|(name, _)| !is_sensitive_query_name(name))
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect::<Vec<_>>();
+        if kept.is_empty() {
+            parsed.set_query(None);
+        } else {
+            parsed.query_pairs_mut().clear().extend_pairs(kept);
+        }
+    }
+    let cleaned = parsed.to_string();
+    if contains_secret(&cleaned, api_key) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn contains_secret(value: &str, secret: &str) -> bool {
+    if secret.is_empty() {
+        return false;
+    }
+    if value.contains(secret) {
+        return true;
+    }
+    let percent_encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
+    if value.contains(&percent_encoded) {
+        return true;
+    }
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer.append_pair("value", secret);
+    let form_encoded = serializer.finish();
+    let form_encoded = form_encoded
+        .strip_prefix("value=")
+        .unwrap_or(form_encoded.as_str());
+    value.contains(form_encoded)
+}
+
+fn is_sensitive_query_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "apikey" | "api_key" | "key" | "token" | "secret" | "password" | "pass" | "auth"
+    ) || lower.ends_with("apikey")
+        || lower.ends_with("token")
 }
 
 fn proxied_download_url(proxy_base: &str, indexer_id: i64, api_key: &str, link: &str) -> String {
@@ -335,6 +402,40 @@ mod tests {
         let xml = releases_xml(&indexer(), &[release], "http://localhost:9696", "key");
         assert!(xml.contains("<guid isPermaLink=\"false\">prowlarr-rs-7-"));
         assert!(!xml.contains("apikey=secret"));
+    }
+
+    #[test]
+    fn strips_credentials_from_comments_and_info_urls() {
+        let mut release = Release {
+            guid: "guid-1".to_string(),
+            title: "Release".to_string(),
+            indexer_id: 7,
+            indexer: "Example".to_string(),
+            size: 1,
+            download_url: None,
+            info_url: Some("https://indexer.example/details/1?apikey=leak&id=7".to_string()),
+            comment_url: Some("https://indexer.example/comments/1?token=hidden&id=8".to_string()),
+            publish_date: None,
+            protocol: "usenet".to_string(),
+            categories: vec![2000],
+            seeders: None,
+            leechers: None,
+            magnet_url: None,
+        };
+        let xml = releases_xml(
+            &indexer(),
+            &[release.clone()],
+            "http://localhost:9696",
+            "key",
+        );
+        assert!(!xml.contains("apikey=leak"));
+        assert!(!xml.contains("token=hidden"));
+        assert!(xml.contains("https://indexer.example/details/1?id=7"));
+        assert!(xml.contains("https://indexer.example/comments/1?id=8"));
+
+        release.comment_url = Some("https://indexer.example/secret/details".to_string());
+        let xml = releases_xml(&indexer(), &[release], "http://localhost:9696", "key");
+        assert!(!xml.contains("indexer.example/secret/details"));
     }
 
     #[test]
