@@ -83,16 +83,9 @@ pub async fn newznab(
                 None => Vec::new(),
             };
 
-            let id_list = id.to_string();
             let result = state
                 .indexers
-                .search_proxy(
-                    query,
-                    Some(&id_list),
-                    Some(limit),
-                    Some(offset),
-                    &requested_categories,
-                )
+                .search_proxy(id, query, Some(limit), Some(offset), &requested_categories)
                 .await;
             match result {
                 Ok(outcome) => {

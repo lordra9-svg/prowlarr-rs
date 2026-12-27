@@ -343,15 +343,16 @@ impl IndexerService {
     /// the query, while the interactive search API keeps requiring one.
     pub async fn search_proxy(
         &self,
+        indexer_id: i64,
         query: Option<&str>,
-        indexer_ids: Option<&str>,
         limit: Option<u32>,
         offset: Option<u32>,
         requested_categories: &[i32],
     ) -> Result<ProxySearchResult, ServiceError> {
+        let id_list = indexer_id.to_string();
         self.search_impl(
             query,
-            indexer_ids,
+            Some(&id_list),
             limit,
             offset,
             Some(requested_categories),
@@ -359,7 +360,7 @@ impl IndexerService {
         )
         .await
         .map(|(releases, matched)| ProxySearchResult {
-            indexer: matched.into_iter().next(),
+            indexer: matched.into_iter().find(|indexer| indexer.id == indexer_id),
             releases,
         })
     }
@@ -720,4 +721,105 @@ fn duplicate_name_error() -> ServiceError {
         "name",
         "An indexer with this name already exists",
     )])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::Indexer;
+    use crate::repositories::{IndexerFields, IndexerRepository, RepositoryError};
+    use async_trait::async_trait;
+
+    struct SnapshotRepository {
+        indexer: Indexer,
+    }
+
+    #[async_trait]
+    impl IndexerRepository for SnapshotRepository {
+        async fn list(&self) -> Result<Vec<Indexer>, RepositoryError> {
+            Ok(vec![self.indexer.clone()])
+        }
+
+        async fn get(&self, id: i64) -> Result<Option<Indexer>, RepositoryError> {
+            Ok((id == self.indexer.id).then(|| self.indexer.clone()))
+        }
+
+        async fn create(
+            &self,
+            _fields: IndexerFields,
+            _added: String,
+            _created_at: String,
+            _updated_at: String,
+        ) -> Result<Indexer, RepositoryError> {
+            Err(RepositoryError::Conflict)
+        }
+
+        async fn update(
+            &self,
+            _id: i64,
+            _fields: IndexerFields,
+            _expected_version: i64,
+            _updated_at: String,
+        ) -> Result<Option<Indexer>, RepositoryError> {
+            Ok(None)
+        }
+
+        async fn delete(&self, _id: i64) -> Result<bool, RepositoryError> {
+            Ok(false)
+        }
+    }
+
+    async fn unit_rss_mock() -> impl axum::response::IntoResponse {
+        (
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "application/xml; charset=utf-8",
+            )],
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+<channel><title>Mock</title><item>
+<title>Unit Release</title>
+<guid>guid-1</guid>
+<link>https://indexer.example/nzb/1</link>
+</item></channel></rss>"#,
+        )
+    }
+
+    #[tokio::test]
+    async fn proxy_search_returns_snapshot_for_requested_indexer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock indexer");
+        let address = listener.local_addr().expect("mock address");
+        tokio::spawn(async move {
+            let app = axum::Router::new().route("/api", axum::routing::get(unit_rss_mock));
+            let _ = axum::serve(listener, app).await;
+        });
+        let indexer = Indexer {
+            id: 7,
+            version: 1,
+            name: "Snapshot Newznab".to_string(),
+            implementation: "newznab".to_string(),
+            protocol: "usenet".to_string(),
+            base_url: format!("http://{address}/api"),
+            api_key: "snapshot-key".to_string(),
+            categories: vec![2000],
+            enable: true,
+            priority: 10,
+            app_profile_id: 1,
+            tags: Vec::new(),
+            added: "2026-12-27T00:00:00Z".to_string(),
+            created_at: "2026-12-27T00:00:00Z".to_string(),
+            updated_at: "2026-12-27T00:00:00Z".to_string(),
+        };
+        let service = IndexerService::new(Arc::new(SnapshotRepository { indexer }));
+        let result = service
+            .search_proxy(7, Some("matrix"), Some(10), Some(0), &[])
+            .await
+            .expect("proxy search");
+        assert_eq!(result.releases.len(), 1);
+        let matched = result.indexer.expect("matched indexer snapshot");
+        assert_eq!(matched.id, 7);
+        assert_eq!(matched.api_key, "snapshot-key");
+    }
 }
