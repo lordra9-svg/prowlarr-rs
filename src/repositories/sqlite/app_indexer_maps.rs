@@ -20,7 +20,8 @@ impl SqliteAppIndexerMapRepository {
 impl AppIndexerMapRepository for SqliteAppIndexerMapRepository {
     async fn list_for_app(&self, app_id: i64) -> Result<Vec<AppIndexerMap>, RepositoryError> {
         let rows = sqlx::query_as::<_, AppIndexerMapRow>(
-            "SELECT id, app_id, indexer_id, remote_indexer_id, remote_indexer_name, destination
+            "SELECT id, app_id, indexer_id, remote_indexer_id, remote_indexer_name, destination,
+                    prowlarr_url
              FROM app_indexer_map WHERE app_id = ? ORDER BY id",
         )
         .bind(app_id)
@@ -38,22 +39,27 @@ impl AppIndexerMapRepository for SqliteAppIndexerMapRepository {
         remote_indexer_id: i64,
         remote_indexer_name: &str,
         destination: &str,
+        prowlarr_url: &str,
     ) -> Result<AppIndexerMap, RepositoryError> {
         let row = sqlx::query_as::<_, AppIndexerMapRow>(
             "INSERT INTO app_indexer_map
-                (app_id, indexer_id, remote_indexer_id, remote_indexer_name, destination)
-             VALUES (?, ?, ?, ?, ?)
+                (app_id, indexer_id, remote_indexer_id, remote_indexer_name, destination,
+                 prowlarr_url)
+             VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT(app_id, indexer_id) DO UPDATE SET
                 remote_indexer_id = excluded.remote_indexer_id,
                 remote_indexer_name = excluded.remote_indexer_name,
-                destination = excluded.destination
-             RETURNING id, app_id, indexer_id, remote_indexer_id, remote_indexer_name, destination",
+                destination = excluded.destination,
+                prowlarr_url = excluded.prowlarr_url
+             RETURNING id, app_id, indexer_id, remote_indexer_id, remote_indexer_name, destination,
+                       prowlarr_url",
         )
         .bind(app_id)
         .bind(indexer_id)
         .bind(remote_indexer_id)
         .bind(remote_indexer_name)
         .bind(destination)
+        .bind(prowlarr_url)
         .fetch_one(&self.pool)
         .await
         .map_err(map_sqlx)?;

@@ -2901,6 +2901,164 @@ async fn application_sync_does_not_reuse_mappings_on_a_new_destination() {
 }
 
 #[tokio::test]
+async fn application_sync_updates_remote_when_prowlarr_url_changes() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB Rebase",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-rebase.example/api",
+            "apiKey": "secret-key",
+            "categories": [2000],
+            "priority": 10
+        }),
+    )
+    .await;
+    let indexer_id = indexer["id"].as_i64().unwrap();
+    let application = create_full_application(
+        &app,
+        json!({
+            "name": "Rebase Radarr",
+            "implementation": "radarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "fullSync"
+        }),
+    )
+    .await;
+    let app_id = application["id"].as_i64().unwrap();
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(response_json(first).await["added"], 1);
+    {
+        let inner = remote.inner.lock().unwrap();
+        assert_eq!(inner.indexers.len(), 1);
+        assert_eq!(
+            inner.indexers[0]["fields"][0]["value"],
+            format!("http://localhost:9696/{indexer_id}/")
+        );
+    }
+
+    let add_only = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"syncLevel":"addOnly","prowlarrUrl":"http://prowlarr-new.example:9696"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(add_only.status(), StatusCode::ACCEPTED);
+    let add_only_sync = run_application_sync(&app, None).await;
+    let body = response_json(add_only_sync).await;
+    assert_eq!(body["added"], 0);
+    assert_eq!(body["updated"], 0);
+    {
+        let inner = remote.inner.lock().unwrap();
+        assert_eq!(inner.indexers.len(), 1);
+        assert_eq!(
+            inner.indexers[0]["fields"][0]["value"],
+            format!("http://localhost:9696/{indexer_id}/")
+        );
+    }
+
+    let full_sync = app
+        .clone()
+        .oneshot(
+            authed(Request::put(format!("/api/v1/applications/{app_id}")))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"syncLevel":"fullSync"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_sync.status(), StatusCode::ACCEPTED);
+    let updated = run_application_sync(&app, None).await;
+    let body = response_json(updated).await;
+    assert_eq!(body["failed"], 0);
+    assert_eq!(body["added"], 0);
+    assert_eq!(body["updated"], 1);
+    assert_eq!(body["removed"], 0);
+    let writes_after_update = {
+        let inner = remote.inner.lock().unwrap();
+        assert_eq!(inner.indexers.len(), 1);
+        assert_eq!(inner.indexers[0]["id"], 41);
+        assert_eq!(
+            inner.indexers[0]["fields"][0]["value"],
+            format!("http://prowlarr-new.example:9696/{indexer_id}/")
+        );
+        inner.writes.len()
+    };
+
+    let steady = run_application_sync(&app, None).await;
+    let body = response_json(steady).await;
+    assert_eq!(body["added"], 0);
+    assert_eq!(body["updated"], 0);
+    assert_eq!(
+        remote.inner.lock().unwrap().writes.len(),
+        writes_after_update
+    );
+}
+
+#[tokio::test]
+async fn migration_0007_backfills_destination_and_prowlarr_url() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    for sql in [
+        include_str!("../migrations/0001_indexers.sql"),
+        include_str!("../migrations/0002_auth.sql"),
+        include_str!("../migrations/0003_indexer_version.sql"),
+        include_str!("../migrations/0004_clear_legacy_indexer_credentials.sql"),
+        include_str!("../migrations/0005_applications.sql"),
+        include_str!("../migrations/0006_application_sync.sql"),
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO application
+            (name, implementation, base_url, api_key, prowlarr_url, sync_level,
+             sync_categories, tags, added, created_at, updated_at)
+         VALUES ('Upgrade', 'radarr', 'http://radarr.example:7878', 'key',
+                 'http://prowlarr.example:9696', 'fullSync', '[]', '[]',
+                 'now', 'now', 'now')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO app_indexer_map
+            (app_id, indexer_id, remote_indexer_id, remote_indexer_name)
+         VALUES (1, 7, 41, 'NZB (Prowlarr)')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::raw_sql(include_str!(
+        "../migrations/0007_app_indexer_map_destination.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let row = sqlx::query_as::<_, (String, String)>(
+        "SELECT destination, prowlarr_url FROM app_indexer_map WHERE id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "http://radarr.example:7878");
+    assert_eq!(row.1, "http://prowlarr.example:9696");
+}
+
+#[tokio::test]
 async fn application_sync_replaces_mapping_when_remote_reuses_an_id() {
     let (remote_base, remote) = start_sync_remote().await;
     let app = test_app().await;

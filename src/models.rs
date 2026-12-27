@@ -47,6 +47,7 @@ pub struct AppIndexerMap {
     pub remote_indexer_id: i64,
     pub remote_indexer_name: String,
     pub destination: String,
+    pub prowlarr_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

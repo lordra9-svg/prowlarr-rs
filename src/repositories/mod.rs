@@ -71,6 +71,7 @@ pub trait AppIndexerMapRepository: Send + Sync {
         remote_indexer_id: i64,
         remote_indexer_name: &str,
         destination: &str,
+        prowlarr_url: &str,
     ) -> Result<AppIndexerMap, RepositoryError>;
     async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
 }

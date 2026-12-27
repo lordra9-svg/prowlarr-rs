@@ -209,7 +209,18 @@ impl ApplicationSyncService {
                 });
                 match remote {
                     Some(remote) => {
-                        !remote_matches_mapping(remote, application, mapping.indexer_id)
+                        let matches_current = remote_matches_mapping(
+                            remote,
+                            &application.prowlarr_url,
+                            mapping.indexer_id,
+                        );
+                        let matches_previous = !mapping.prowlarr_url.is_empty()
+                            && remote_matches_mapping(
+                                remote,
+                                &mapping.prowlarr_url,
+                                mapping.indexer_id,
+                            );
+                        !(matches_current || matches_previous)
                     }
                     None => true,
                 }
@@ -269,6 +280,7 @@ impl ApplicationSyncService {
                     remote_id,
                     &remote_name,
                     &application.base_url,
+                    &application.prowlarr_url,
                 )
                 .await
                 .map_err(|error| format!("could not save indexer mapping: {error}"))?;
@@ -305,6 +317,12 @@ impl ApplicationSyncService {
                 });
                 match remote {
                     Some(remote) => {
+                        let mut refresh_mapping = mapping.prowlarr_url != application.prowlarr_url
+                            && remote_matches_mapping(
+                                remote,
+                                &application.prowlarr_url,
+                                indexer.id,
+                            );
                         if force_sync
                             || remote_needs_update(
                                 remote,
@@ -329,6 +347,28 @@ impl ApplicationSyncService {
                             )
                             .await?;
                             counts.updated += 1;
+                            refresh_mapping = true;
+                        }
+                        if refresh_mapping {
+                            let refreshed = self
+                                .mappings
+                                .upsert(
+                                    application.id,
+                                    indexer.id,
+                                    mapping.remote_indexer_id,
+                                    &remote_indexer_name(indexer),
+                                    &application.base_url,
+                                    &application.prowlarr_url,
+                                )
+                                .await
+                                .map_err(|error| {
+                                    format!("could not save indexer mapping: {error}")
+                                })?;
+                            if let Some(existing) =
+                                mappings.iter_mut().find(|current| current.id == mapping.id)
+                            {
+                                *existing = refreshed;
+                            }
                         }
                     }
                     None => {
@@ -358,6 +398,7 @@ impl ApplicationSyncService {
                                 new_id,
                                 remote_name,
                                 &application.base_url,
+                                &application.prowlarr_url,
                             )
                             .await
                             .map_err(|error| format!("could not save indexer mapping: {error}"))?;
@@ -396,6 +437,7 @@ impl ApplicationSyncService {
                     new_id,
                     remote_name,
                     &application.base_url,
+                    &application.prowlarr_url,
                 )
                 .await
                 .map_err(|error| format!("could not save indexer mapping: {error}"))?;
@@ -568,16 +610,47 @@ fn is_remote_newznab_indexer(remote: &Value) -> bool {
         .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "newznab" | "torznab"))
 }
 
-fn remote_matches_mapping(remote: &Value, application: &Application, indexer_id: i64) -> bool {
+fn remote_matches_mapping(remote: &Value, prowlarr_url: &str, indexer_id: i64) -> bool {
     field_str(remote, "baseUrl")
-        .and_then(|base_url| parse_remote_indexer_id(base_url, &application.prowlarr_url))
+        .and_then(|base_url| parse_remote_indexer_id(base_url, prowlarr_url))
         == Some(indexer_id)
 }
 
+fn remote_base_url_matches(remote: &Value, application: &Application, indexer: &Indexer) -> bool {
+    let Some(base_url) = field_str(remote, "baseUrl") else {
+        return false;
+    };
+    let expected = remote_base_url(application, indexer);
+    let (Ok(base), Ok(expected)) = (url::Url::parse(base_url.trim()), url::Url::parse(&expected))
+    else {
+        return false;
+    };
+    base.scheme() == expected.scheme()
+        && base.host_str() == expected.host_str()
+        && base.port_or_known_default() == expected.port_or_known_default()
+        && base.username().is_empty()
+        && base.password().is_none()
+        && base.query().is_none()
+        && base.fragment().is_none()
+        && base.path().trim_end_matches('/') == expected.path().trim_end_matches('/')
+}
+
 fn parse_remote_indexer_id(base_url: &str, prowlarr_url: &str) -> Option<i64> {
-    let prefix = format!("{}/", prowlarr_url.trim_end_matches('/'));
-    let remainder = base_url.strip_prefix(&prefix)?;
-    let remainder = remainder.trim_end_matches('/');
+    let base = url::Url::parse(base_url.trim()).ok()?;
+    let prowlarr = url::Url::parse(prowlarr_url.trim()).ok()?;
+    if base.scheme() != prowlarr.scheme()
+        || base.host_str()? != prowlarr.host_str()?
+        || base.port_or_known_default() != prowlarr.port_or_known_default()
+        || !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+    {
+        return None;
+    }
+    let prefix = prowlarr.path().trim_end_matches('/');
+    let remainder = base.path().strip_prefix(prefix)?;
+    let remainder = remainder.trim_start_matches('/').trim_end_matches('/');
     let remainder = remainder.strip_suffix("/api").unwrap_or(remainder);
     let remainder = remainder.trim_end_matches('/');
     if remainder.is_empty() || remainder.contains('/') {
@@ -737,7 +810,7 @@ fn remote_needs_update(
     if remote.get("configContract").and_then(Value::as_str) != Some(contract.as_str()) {
         return true;
     }
-    if field_str(remote, "baseUrl") != Some(remote_base_url(application, indexer).as_str()) {
+    if !remote_base_url_matches(remote, application, indexer) {
         return true;
     }
     if field_str(remote, "apiPath") != Some("/api") {
@@ -790,5 +863,44 @@ fn request_error(error: reqwest::Error) -> String {
         "could not read remote response".to_string()
     } else {
         "remote application request failed".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_canonical_remote_indexer_urls() {
+        assert_eq!(
+            parse_remote_indexer_id("http://LOCALHOST:9696/7/", "http://localhost:9696"),
+            Some(7)
+        );
+        assert_eq!(
+            parse_remote_indexer_id("http://localhost:80/7/api", "http://localhost"),
+            Some(7)
+        );
+        assert_eq!(
+            parse_remote_indexer_id(
+                "https://public.example/prowlarr/7/",
+                "https://public.example/prowlarr"
+            ),
+            Some(7)
+        );
+        assert_eq!(
+            parse_remote_indexer_id(
+                "https://public.example/other/7/",
+                "https://public.example/prowlarr"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_remote_indexer_id("https://other.example/7/", "https://public.example"),
+            None
+        );
+        assert_eq!(
+            parse_remote_indexer_id("http://localhost:9696/0/", "http://localhost:9696"),
+            None
+        );
     }
 }

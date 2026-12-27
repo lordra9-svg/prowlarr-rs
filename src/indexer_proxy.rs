@@ -83,10 +83,15 @@ pub fn releases_xml(
             .download_url
             .as_deref()
             .and_then(|link| proxied_download_url(proxy_base, indexer.id, api_key, link));
-        let direct_magnet = release
-            .download_url
+        let direct_magnet = release.download_url.as_deref().filter(|link| {
+            url::Url::parse(link).is_ok_and(|parsed| parsed.scheme() == "magnet")
+                && !contains_secret(link, &indexer.api_key)
+        });
+        let magnet = release
+            .magnet_url
             .as_deref()
-            .filter(|link| url::Url::parse(link).is_ok_and(|parsed| parsed.scheme() == "magnet"));
+            .filter(|link| !link.trim().is_empty() && !contains_secret(link, &indexer.api_key))
+            .or(direct_magnet);
         let guid_leaks_download = matches!(
             release.download_url.as_deref(),
             Some(url) if url == release.guid
@@ -110,8 +115,7 @@ pub fn releases_xml(
             .and_then(|url| sanitize_public_url(url, &indexer.api_key));
         let link = proxied_download
             .as_deref()
-            .or(direct_magnet)
-            .or(release.magnet_url.as_deref())
+            .or(magnet)
             .or(safe_info.as_deref());
         if let Some(link) = link {
             xml.push_str(&format!("      <link>{}</link>\n", escape_text(link)));
@@ -166,7 +170,7 @@ pub fn releases_xml(
                 "      <{attr_prefix}:attr name=\"leechers\" value=\"{leechers}\"/>\n"
             ));
         }
-        if let Some(magnet_url) = release.magnet_url.as_deref() {
+        if let Some(magnet_url) = magnet {
             xml.push_str(&format!(
                 "      <{attr_prefix}:attr name=\"magneturl\" value=\"{}\"/>\n",
                 escape_attribute(magnet_url)
@@ -407,6 +411,38 @@ mod tests {
         assert!(xml.contains("<link>magnet:?xt=urn:btih:abc</link>"));
         assert!(!xml.contains("/download?"));
         assert!(!xml.contains("<enclosure"));
+        assert!(xml.contains("torznab:attr name=\"magneturl\" value=\"magnet:?xt=urn:btih:abc\""));
+    }
+
+    #[test]
+    fn strips_configured_api_key_from_magnet_links() {
+        let release = Release {
+            guid: "guid-secret-magnet".to_string(),
+            title: "Secret Magnet".to_string(),
+            indexer_id: 7,
+            indexer: "Example".to_string(),
+            size: 10,
+            download_url: Some(
+                "magnet:?xt=urn:btih:abc&tr=https://tracker.example/secret%20key%26more"
+                    .to_string(),
+            ),
+            info_url: Some("https://indexer.example/details/1".to_string()),
+            comment_url: None,
+            publish_date: None,
+            protocol: "torrent".to_string(),
+            categories: vec![2000],
+            seeders: None,
+            leechers: None,
+            magnet_url: Some(
+                "magnet:?xt=urn:btih:def&tr=https://tracker.example/secret%20key%26more"
+                    .to_string(),
+            ),
+        };
+        let xml = releases_xml(&indexer(), &[release], "https://prowlarr.test", "api-key");
+        assert!(!xml.contains("magnet:"));
+        assert!(!xml.contains("secret%20key%26more"));
+        assert!(!xml.contains("magneturl"));
+        assert!(xml.contains("<link>https://indexer.example/details/1</link>"));
     }
 
     #[test]
