@@ -2520,6 +2520,58 @@ async fn application_sync_pushes_updates_removes_and_respects_tags() {
 }
 
 #[tokio::test]
+async fn application_sync_add_only_readds_missing_remote_indexer() {
+    let (remote_base, remote) = start_sync_remote().await;
+    let app = test_app().await;
+    create_full_indexer(
+        &app,
+        json!({
+            "name": "NZB Readd",
+            "implementation": "newznab",
+            "baseUrl": "https://indexer-readd.example/api",
+            "apiKey": "secret-readd",
+            "categories": [2000],
+            "priority": 10
+        }),
+    )
+    .await;
+    create_full_application(
+        &app,
+        json!({
+            "name": "Add Only Sonarr",
+            "implementation": "Sonarr",
+            "baseUrl": remote_base,
+            "apiKey": "app-key",
+            "prowlarrUrl": "http://localhost:9696",
+            "syncLevel": "addOnly",
+            "syncCategories": [2000]
+        }),
+    )
+    .await;
+
+    let first = run_application_sync(&app, None).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(response_json(first).await["added"], 1);
+    assert_eq!(remote.inner.lock().unwrap().indexers.len(), 1);
+
+    {
+        let mut inner = remote.inner.lock().unwrap();
+        inner.indexers.clear();
+        inner.writes.clear();
+    }
+
+    let second = run_application_sync(&app, None).await;
+    assert_eq!(second.status(), StatusCode::OK);
+    let body = response_json(second).await;
+    assert_eq!(body["added"], 1);
+    assert_eq!(body["updated"], 0);
+    let inner = remote.inner.lock().unwrap();
+    assert_eq!(inner.indexers.len(), 1);
+    assert_eq!(inner.indexers[0]["name"], "NZB Readd (Prowlarr)");
+    assert!(inner.writes.iter().any(|write| write.starts_with("POST ")));
+}
+
+#[tokio::test]
 async fn application_sync_adopts_existing_remote_indexers_for_prowlarr_url() {
     let (remote_base, remote) = start_sync_remote().await;
     let app = test_app().await;

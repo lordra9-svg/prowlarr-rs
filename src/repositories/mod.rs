@@ -72,8 +72,6 @@ pub trait AppIndexerMapRepository: Send + Sync {
         remote_indexer_name: &str,
     ) -> Result<AppIndexerMap, RepositoryError>;
     async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
-    async fn delete_for_indexer(&self, app_id: i64, indexer_id: i64)
-    -> Result<(), RepositoryError>;
 }
 
 #[async_trait]

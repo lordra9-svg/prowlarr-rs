@@ -3,6 +3,7 @@ use std::sync::Arc;
 use reqwest::Method;
 use serde::Serialize;
 use serde_json::{Value, json};
+use servarr_secret::MASKED_SECRET;
 
 use super::{AuthService, ServiceError, now_rfc3339};
 use crate::indexer_search;
@@ -10,7 +11,6 @@ use crate::models::{Application, Indexer};
 use crate::repositories::{AppIndexerMapRepository, ApplicationRepository, IndexerRepository};
 
 const MAX_SYNC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-const MASKED_SECRET: &str = "********";
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -204,10 +204,29 @@ impl ApplicationSyncService {
             let supported = is_supported_indexer(indexer);
             let tags_match = tags_match(application, indexer);
             let categories = effective_categories(application, indexer);
-            let mapping = mappings
+            let mapping = match mappings
                 .iter()
                 .find(|mapping| mapping.indexer_id == indexer.id)
-                .cloned();
+                .cloned()
+            {
+                Some(mapping) => {
+                    let remote_exists = remote_list.iter().any(|remote| {
+                        remote.get("id").and_then(Value::as_i64) == Some(mapping.remote_indexer_id)
+                    });
+                    if remote_exists {
+                        Some(mapping)
+                    } else {
+                        // The mapped remote indexer was deleted or the remote application was
+                        // rebuilt; drop the stale mapping so addOnly and fullSync both re-add it.
+                        self.mappings.delete(mapping.id).await.map_err(|error| {
+                            format!("could not delete stale indexer mapping: {error}")
+                        })?;
+                        mappings.retain(|current| current.id != mapping.id);
+                        None
+                    }
+                }
+                None => None,
+            };
 
             if let Some(mapping) = mapping {
                 if application.sync_level != "fullSync" || !supported || !tags_match {

@@ -93,7 +93,13 @@ pub async fn newznab(
             let id_list = id.to_string();
             let result = state
                 .indexers
-                .search(Some(query), Some(&id_list), Some(limit), Some(offset))
+                .search_with_categories(
+                    Some(query),
+                    Some(&id_list),
+                    Some(limit),
+                    Some(offset),
+                    Some(&requested_categories),
+                )
                 .await;
             match result {
                 Ok(releases) => {

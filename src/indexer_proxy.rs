@@ -190,6 +190,11 @@ fn sanitize_public_url(value: &str, api_key: &str) -> Option<String> {
     let Ok(mut parsed) = url::Url::parse(trimmed) else {
         return Some(trimmed.to_string());
     };
+    if (!parsed.username().is_empty() || parsed.password().is_some())
+        && (parsed.set_username("").is_err() || parsed.set_password(None).is_err())
+    {
+        return None;
+    }
     if matches!(parsed.scheme(), "http" | "https")
         && parsed
             .query_pairs()
@@ -238,9 +243,27 @@ fn is_sensitive_query_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "apikey" | "api_key" | "key" | "token" | "secret" | "password" | "pass" | "auth"
+        "apikey"
+            | "api_key"
+            | "api-key"
+            | "key"
+            | "token"
+            | "secret"
+            | "password"
+            | "pass"
+            | "passkey"
+            | "rsskey"
+            | "auth"
+            | "authkey"
+            | "accesskey"
+            | "secretkey"
+            | "privatekey"
     ) || lower.ends_with("apikey")
         || lower.ends_with("token")
+        || lower.ends_with("passkey")
+        || lower.ends_with("rsskey")
+        || lower.ends_with("accesskey")
+        || lower.ends_with("secretkey")
 }
 
 fn proxied_download_url(proxy_base: &str, indexer_id: i64, api_key: &str, link: &str) -> String {
@@ -436,6 +459,79 @@ mod tests {
         release.comment_url = Some("https://indexer.example/secret/details".to_string());
         let xml = releases_xml(&indexer(), &[release], "http://localhost:9696", "key");
         assert!(!xml.contains("indexer.example/secret/details"));
+    }
+
+    #[test]
+    fn strips_userinfo_and_tracker_keys_from_public_urls() {
+        assert_eq!(
+            sanitize_public_url(
+                "https://user:tracker-pass@indexer.example/details/1?passkey=abc&id=7",
+                "configured-secret"
+            )
+            .as_deref(),
+            Some("https://indexer.example/details/1?id=7")
+        );
+        assert_eq!(
+            sanitize_public_url(
+                "https://indexer.example/details/1?rsskey=abc&id=7",
+                "configured-secret"
+            )
+            .as_deref(),
+            Some("https://indexer.example/details/1?id=7")
+        );
+        assert_eq!(
+            sanitize_public_url(
+                "https://indexer.example/details/1?rsskey=abc",
+                "configured-secret"
+            )
+            .as_deref(),
+            Some("https://indexer.example/details/1")
+        );
+        assert!(
+            sanitize_public_url(
+                "https://user:configured-secret@indexer.example/details",
+                "configured-secret"
+            )
+            .is_none()
+        );
+        let mut release = Release {
+            guid: "guid-1".to_string(),
+            title: "Release".to_string(),
+            indexer_id: 7,
+            indexer: "Example".to_string(),
+            size: 1,
+            download_url: None,
+            info_url: Some(
+                "https://user:tracker-pass@indexer.example/details/1?passkey=leak&id=7".to_string(),
+            ),
+            comment_url: Some("https://indexer.example/comments/1?rsskey=leak2&id=8".to_string()),
+            publish_date: None,
+            protocol: "usenet".to_string(),
+            categories: vec![2000],
+            seeders: None,
+            leechers: None,
+            magnet_url: None,
+        };
+        let xml = releases_xml(
+            &indexer(),
+            &[release.clone()],
+            "http://localhost:9696",
+            "configured-secret",
+        );
+        assert!(!xml.contains("tracker-pass"));
+        assert!(!xml.contains("passkey"));
+        assert!(!xml.contains("rsskey"));
+        assert!(xml.contains("https://indexer.example/details/1?id=7"));
+        assert!(xml.contains("https://indexer.example/comments/1?id=8"));
+        release.comment_url = None;
+        let xml = releases_xml(
+            &indexer(),
+            &[release],
+            "http://localhost:9696",
+            "configured-secret",
+        );
+        assert!(!xml.contains("tracker-pass"));
+        assert!(!xml.contains("passkey"));
     }
 
     #[test]

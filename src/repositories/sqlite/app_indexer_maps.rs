@@ -67,18 +67,4 @@ impl AppIndexerMapRepository for SqliteAppIndexerMapRepository {
 
         Ok(result.rows_affected() > 0)
     }
-
-    async fn delete_for_indexer(
-        &self,
-        app_id: i64,
-        indexer_id: i64,
-    ) -> Result<(), RepositoryError> {
-        sqlx::query("DELETE FROM app_indexer_map WHERE app_id = ? AND indexer_id = ?")
-            .bind(app_id)
-            .bind(indexer_id)
-            .execute(&self.pool)
-            .await
-            .map_err(map_sqlx)?;
-        Ok(())
-    }
 }

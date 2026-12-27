@@ -52,12 +52,19 @@ pub fn build_search_url(
     query: &str,
     limit: u32,
     offset: u32,
+    requested_categories: &[i32],
 ) -> Result<String, String> {
     let mut url = url::Url::parse(&indexer.base_url).map_err(|error| error.to_string())?;
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT).to_string();
     let offset = offset.to_string();
-    let categories = indexer
-        .categories
+    let mut selected_categories = if requested_categories.is_empty() {
+        indexer.categories.clone()
+    } else {
+        requested_categories.to_vec()
+    };
+    selected_categories.sort_unstable();
+    selected_categories.dedup();
+    let categories = selected_categories
         .iter()
         .map(i32::to_string)
         .collect::<Vec<_>>()
@@ -97,12 +104,13 @@ pub async fn search_indexer(
     query: &str,
     limit: u32,
     offset: u32,
+    requested_categories: &[i32],
 ) -> Result<Vec<Release>, String> {
     if indexer.implementation == "cardigann" {
         return Err("Cardigann definitions are not supported yet".to_string());
     }
 
-    let url = build_search_url(indexer, query, limit, offset)?;
+    let url = build_search_url(indexer, query, limit, offset, requested_categories)?;
     let body = fetch_xml(client, &url).await?;
     let mut releases = parse_releases(indexer, &body)?;
     releases.truncate(MAX_RESULTS);
@@ -685,7 +693,7 @@ mod tests {
 
     #[test]
     fn builds_encoded_search_url_with_categories_and_paging() {
-        let url = build_search_url(&indexer(), "The Matrix 1999", 250, 50).unwrap();
+        let url = build_search_url(&indexer(), "The Matrix 1999", 250, 50, &[]).unwrap();
         let parsed = url::Url::parse(&url).unwrap();
         let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
 
@@ -709,13 +717,21 @@ mod tests {
     fn omits_empty_categories_and_zero_offset() {
         let mut value = indexer();
         value.categories.clear();
-        let url = build_search_url(&value, "Matrix", 9999, 0).unwrap();
+        let url = build_search_url(&value, "Matrix", 9999, 0, &[]).unwrap();
         let parsed = url::Url::parse(&url).unwrap();
         let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
 
         assert!(!pairs.contains_key("cat"));
         assert!(!pairs.contains_key("offset"));
         assert_eq!(pairs.get("limit").map(String::as_str), Some("1000"));
+    }
+
+    #[test]
+    fn requested_categories_override_configured_categories() {
+        let url = build_search_url(&indexer(), "Matrix", 10, 0, &[5000, 2040, 5000]).unwrap();
+        let parsed = url::Url::parse(&url).unwrap();
+        let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("cat").map(String::as_str), Some("2040,5000"));
     }
 
     #[test]

@@ -41,6 +41,7 @@ pub struct IndexerService {
     client: reqwest::Client,
     search_slots: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
+    download_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl IndexerService {
@@ -50,6 +51,7 @@ impl IndexerService {
             client: indexer_search::build_http_client(),
             search_slots: Arc::new(tokio::sync::Semaphore::new(SEARCH_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
+            download_slots: Arc::new(tokio::sync::Semaphore::new(DOWNLOAD_CONCURRENCY)),
         }
     }
 
@@ -245,6 +247,20 @@ impl IndexerService {
             ));
         }
 
+        let _permit = match tokio::time::timeout(
+            SEARCH_SLOT_WAIT,
+            self.download_slots.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            _ => {
+                return Err(ServiceError::BadGateway(
+                    "download service is busy; try again".to_string(),
+                ));
+            }
+        };
+
         let mut response = self.client.get(requested).send().await.map_err(|error| {
             let reason = indexer_search::request_error(error);
             tracing::warn!(indexer_id = indexer.id, %reason, "indexer download request failed");
@@ -292,6 +308,18 @@ impl IndexerService {
         indexer_ids: Option<&str>,
         limit: Option<u32>,
         offset: Option<u32>,
+    ) -> Result<Vec<Release>, ServiceError> {
+        self.search_with_categories(query, indexer_ids, limit, offset, None)
+            .await
+    }
+
+    pub async fn search_with_categories(
+        &self,
+        query: Option<&str>,
+        indexer_ids: Option<&str>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        requested_categories: Option<&[i32]>,
     ) -> Result<Vec<Release>, ServiceError> {
         let mut errors = Vec::new();
         let query = query.unwrap_or_default().trim();
@@ -359,6 +387,7 @@ impl IndexerService {
             return Ok(Vec::new());
         }
 
+        let requested_categories = requested_categories.unwrap_or_default().to_vec();
         let mut tasks = tokio::task::JoinSet::new();
         for indexer in matching {
             let semaphore = self.search_slots.clone();
@@ -366,6 +395,7 @@ impl IndexerService {
             let client = self.client.clone();
             let query = query.to_string();
             let offset = offset.unwrap_or(0);
+            let requested_categories = requested_categories.clone();
             tasks.spawn(async move {
                 let _permit =
                     match tokio::time::timeout(SEARCH_SLOT_WAIT, semaphore.acquire_owned()).await {
@@ -397,8 +427,15 @@ impl IndexerService {
                         );
                     }
                 }
-                let result =
-                    indexer_search::search_indexer(&client, &indexer, &query, limit, offset).await;
+                let result = indexer_search::search_indexer(
+                    &client,
+                    &indexer,
+                    &query,
+                    limit,
+                    offset,
+                    &requested_categories,
+                )
+                .await;
                 (indexer.name, result)
             });
         }
@@ -463,6 +500,7 @@ fn validate_create(input: IndexerInput) -> Result<IndexerFields, ServiceError> {
 
 const SEARCH_CONCURRENCY: usize = 4;
 const TEST_CONCURRENCY: usize = 2;
+const DOWNLOAD_CONCURRENCY: usize = 2;
 const MAX_AGGREGATE_RESULTS: usize = 5000;
 const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
 const SEARCH_SLOT_WAIT: Duration = Duration::from_secs(30);
