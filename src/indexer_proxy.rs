@@ -248,16 +248,10 @@ fn contains_secret(value: &str, secret: &str) -> bool {
     if contains_bytes(&decoded, secret.as_bytes()) {
         return true;
     }
-    if decoded.contains(&b'+') {
-        let plus_decoded = decoded
-            .iter()
-            .map(|byte| if *byte == b'+' { b' ' } else { *byte })
-            .collect::<Vec<_>>();
-        if contains_bytes(&plus_decoded, secret.as_bytes()) {
-            return true;
-        }
-    }
-    false
+    // Form encoding maps raw '+' to space before percent-decoding, while '%2B' stays a
+    // literal '+'. Decode that form separately so both representations are caught.
+    let form_decoded = percent_decode(&value.replace('+', " "));
+    contains_bytes(&form_decoded, secret.as_bytes())
 }
 
 fn percent_encode_rfc3986(value: &str) -> String {
@@ -526,6 +520,40 @@ mod tests {
             "https://tracker.example/other",
             "secret key"
         ));
+        assert!(contains_secret(
+            "https://tracker.example/release-a%2Bb+c/file",
+            "a+b c"
+        ));
+        assert!(!contains_secret(
+            "https://tracker.example/release-a%2Bb%2Bc/file",
+            "a+b c"
+        ));
+        let mut mixed_indexer = indexer();
+        mixed_indexer.api_key = "a+b c".to_string();
+        let mixed_guid = Release {
+            guid: "release-a%2Bb+c".to_string(),
+            title: "Mixed Key GUID".to_string(),
+            indexer_id: 7,
+            indexer: "Example".to_string(),
+            size: 10,
+            download_url: None,
+            info_url: None,
+            comment_url: None,
+            publish_date: None,
+            protocol: "torrent".to_string(),
+            categories: vec![2000],
+            seeders: None,
+            leechers: None,
+            magnet_url: None,
+        };
+        let xml = releases_xml(
+            &mixed_indexer,
+            &[mixed_guid],
+            "https://prowlarr.test",
+            "api-key",
+        );
+        assert!(!xml.contains("release-a%2Bb+c"));
+        assert!(xml.contains("<guid isPermaLink=\"false\">prowlarr-rs-7-"));
     }
 
     #[test]

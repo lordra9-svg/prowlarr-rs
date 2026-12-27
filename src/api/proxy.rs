@@ -95,8 +95,13 @@ pub async fn newznab(
                 )
                 .await;
             match result {
-                Ok(releases) => {
-                    let releases = releases
+                Ok(outcome) => {
+                    // Render with the same indexer snapshot the search was issued with, so a
+                    // concurrent key rotation cannot make sanitization check a different key
+                    // than the one sent upstream.
+                    let render_indexer = outcome.indexer.as_ref().unwrap_or(&indexer);
+                    let releases = outcome
+                        .releases
                         .into_iter()
                         .filter(|release| {
                             indexer_proxy::matches_categories(release, &requested_categories)
@@ -105,7 +110,12 @@ pub async fn newznab(
                     let proxy_base = proxy_base_url(&state, &headers).unwrap_or_default();
                     xml_response(
                         StatusCode::OK,
-                        indexer_proxy::releases_xml(&indexer, &releases, &proxy_base, &api_key),
+                        indexer_proxy::releases_xml(
+                            render_indexer,
+                            &releases,
+                            &proxy_base,
+                            &api_key,
+                        ),
                     )
                 }
                 Err(error) => proxy_error(error),

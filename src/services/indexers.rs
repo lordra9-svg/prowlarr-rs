@@ -36,6 +36,11 @@ pub struct DownloadFile {
     pub bytes: Vec<u8>,
 }
 
+pub struct ProxySearchResult {
+    pub indexer: Option<Indexer>,
+    pub releases: Vec<Release>,
+}
+
 pub struct IndexerService {
     repository: Arc<dyn IndexerRepository>,
     client: reqwest::Client,
@@ -311,6 +316,7 @@ impl IndexerService {
     ) -> Result<Vec<Release>, ServiceError> {
         self.search_impl(query, indexer_ids, limit, offset, None, false)
             .await
+            .map(|(releases, _)| releases)
     }
 
     pub async fn search_with_categories(
@@ -330,6 +336,7 @@ impl IndexerService {
             false,
         )
         .await
+        .map(|(releases, _)| releases)
     }
 
     /// Proxy search path: category-only recent-feed requests from remote applications may omit
@@ -341,7 +348,7 @@ impl IndexerService {
         limit: Option<u32>,
         offset: Option<u32>,
         requested_categories: &[i32],
-    ) -> Result<Vec<Release>, ServiceError> {
+    ) -> Result<ProxySearchResult, ServiceError> {
         self.search_impl(
             query,
             indexer_ids,
@@ -351,6 +358,10 @@ impl IndexerService {
             true,
         )
         .await
+        .map(|(releases, matched)| ProxySearchResult {
+            indexer: matched.into_iter().next(),
+            releases,
+        })
     }
 
     async fn search_impl(
@@ -361,7 +372,7 @@ impl IndexerService {
         offset: Option<u32>,
         requested_categories: Option<&[i32]>,
         allow_empty_query: bool,
-    ) -> Result<Vec<Release>, ServiceError> {
+    ) -> Result<(Vec<Release>, Vec<Indexer>), ServiceError> {
         let mut errors = Vec::new();
         let query = query.unwrap_or_default().trim();
         if query.is_empty() {
@@ -427,9 +438,10 @@ impl IndexerService {
             .collect();
 
         if matching.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
 
+        let matched_indexers = matching.clone();
         let requested_categories = requested_categories.unwrap_or_default().to_vec();
         let mut tasks = tokio::task::JoinSet::new();
         for indexer in matching {
@@ -515,7 +527,7 @@ impl IndexerService {
             )));
         }
 
-        Ok(results)
+        Ok((results, matched_indexers))
     }
 }
 
