@@ -1,7 +1,9 @@
+pub mod application_sync;
 pub mod applications;
 pub mod auth;
 pub mod indexers;
 
+pub use application_sync::{ApplicationSyncService, ApplicationSyncSummary};
 pub use applications::{ApplicationService, ApplicationTestResult};
 pub use auth::{AuthService, AuthStatus, AuthUser};
 pub use indexers::{IndexerService, IndexerTestResult};

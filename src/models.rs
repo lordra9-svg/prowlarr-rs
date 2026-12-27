@@ -14,6 +14,7 @@ pub struct Indexer {
     pub enable: bool,
     pub priority: i32,
     pub app_profile_id: i64,
+    pub tags: Vec<i32>,
     pub added: String,
     pub created_at: String,
     pub updated_at: String,
@@ -35,6 +36,16 @@ pub struct Application {
     pub added: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppIndexerMap {
+    pub id: i64,
+    pub app_id: i64,
+    pub indexer_id: i64,
+    pub remote_indexer_id: i64,
+    pub remote_indexer_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
