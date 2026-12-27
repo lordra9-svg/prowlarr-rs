@@ -83,7 +83,7 @@ commits, stop the new server first, then restore the snapshot that matches how i
   **and saved WAL** (and `-shm` if present) back together. Do not delete the restored WAL; it may
   hold committed transactions. Verify with `PRAGMA integrity_check;`.
 
-Migration `0006` is additive: it adds `tags` to indexers (default empty) and creates the `app_indexer_map` table for sync state, so existing indexer credentials are preserved. Applications with no tags continue to sync all matching indexers. Migration `0007` adds the mapping destination column and backfills it from each profile's `baseUrl`, so mappings are scoped to the application server they were created against.
+Migration `0006` is additive: it adds `tags` to indexers (default empty) and creates the `app_indexer_map` table for sync state, so existing indexer credentials are preserved. Applications with no tags continue to sync all matching indexers. Migration `0007` adds the mapping destination and Prowlarr URL columns and backfills them from each profile's `baseUrl` and `prowlarrUrl`, so mappings are scoped to the application server they were created against and remain owned across Prowlarr URL changes.
 
 Then start the old binary. The old binary otherwise rejects the newer `_sqlx_migrations` ledger.
 Never edit or delete migration rows in place, and do not restore an unverified backup.

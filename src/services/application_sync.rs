@@ -649,8 +649,13 @@ fn parse_remote_indexer_id(base_url: &str, prowlarr_url: &str) -> Option<i64> {
         return None;
     }
     let prefix = prowlarr.path().trim_end_matches('/');
-    let remainder = base.path().strip_prefix(prefix)?;
-    let remainder = remainder.trim_start_matches('/').trim_end_matches('/');
+    let remainder = if prefix.is_empty() {
+        base.path().trim_start_matches('/')
+    } else {
+        let remainder = base.path().strip_prefix(prefix)?;
+        remainder.strip_prefix('/')?
+    };
+    let remainder = remainder.trim_end_matches('/');
     let remainder = remainder.strip_suffix("/api").unwrap_or(remainder);
     let remainder = remainder.trim_end_matches('/');
     if remainder.is_empty() || remainder.contains('/') {
@@ -893,6 +898,27 @@ mod tests {
                 "https://public.example/prowlarr"
             ),
             None
+        );
+        assert_eq!(
+            parse_remote_indexer_id(
+                "https://public.example/prowlarr7/",
+                "https://public.example/prowlarr"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_remote_indexer_id(
+                "https://public.example/prowlarr2/",
+                "https://public.example/prowlarr"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_remote_indexer_id(
+                "https://public.example/prowlarr/7/",
+                "https://public.example/prowlarr"
+            ),
+            Some(7)
         );
         assert_eq!(
             parse_remote_indexer_id("https://other.example/7/", "https://public.example"),

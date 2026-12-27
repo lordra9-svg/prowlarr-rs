@@ -83,15 +83,16 @@ pub fn releases_xml(
             .download_url
             .as_deref()
             .and_then(|link| proxied_download_url(proxy_base, indexer.id, api_key, link));
-        let direct_magnet = release.download_url.as_deref().filter(|link| {
-            url::Url::parse(link).is_ok_and(|parsed| parsed.scheme() == "magnet")
-                && !contains_secret(link, &indexer.api_key)
-        });
-        let magnet = release
-            .magnet_url
+        let direct_magnet = release
+            .download_url
             .as_deref()
-            .filter(|link| !link.trim().is_empty() && !contains_secret(link, &indexer.api_key))
-            .or(direct_magnet);
+            .filter(|link| is_magnet_link(link) && !contains_secret(link, &indexer.api_key));
+        let magnet = direct_magnet.or_else(|| {
+            release
+                .magnet_url
+                .as_deref()
+                .filter(|link| is_magnet_link(link) && !contains_secret(link, &indexer.api_key))
+        });
         let guid_leaks_download = matches!(
             release.download_url.as_deref(),
             Some(url) if url == release.guid
@@ -182,6 +183,10 @@ pub fn releases_xml(
     xml
 }
 
+fn is_magnet_link(value: &str) -> bool {
+    url::Url::parse(value.trim()).is_ok_and(|parsed| parsed.scheme() == "magnet")
+}
+
 fn fallback_guid(indexer_id: i64, value: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in value.as_bytes() {
@@ -235,17 +240,72 @@ fn contains_secret(value: &str, secret: &str) -> bool {
     if value.contains(secret) {
         return true;
     }
-    let percent_encoded: String = url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
-    if value.contains(&percent_encoded) {
+    let strict = percent_encode_rfc3986(secret);
+    if value.contains(&strict) {
         return true;
     }
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    serializer.append_pair("value", secret);
-    let form_encoded = serializer.finish();
-    let form_encoded = form_encoded
-        .strip_prefix("value=")
-        .unwrap_or(form_encoded.as_str());
-    value.contains(form_encoded)
+    let decoded = percent_decode(value);
+    if contains_bytes(&decoded, secret.as_bytes()) {
+        return true;
+    }
+    if decoded.contains(&b'+') {
+        let plus_decoded = decoded
+            .iter()
+            .map(|byte| if *byte == b'+' { b' ' } else { *byte })
+            .collect::<Vec<_>>();
+        if contains_bytes(&plus_decoded, secret.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn percent_encode_rfc3986(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn percent_decode(value: &str) -> Vec<u8> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    decoded
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 fn is_sensitive_query_name(name: &str) -> bool {
@@ -416,6 +476,8 @@ mod tests {
 
     #[test]
     fn strips_configured_api_key_from_magnet_links() {
+        let mut encoded_indexer = indexer();
+        encoded_indexer.api_key = "secret key".to_string();
         let release = Release {
             guid: "guid-secret-magnet".to_string(),
             title: "Secret Magnet".to_string(),
@@ -438,11 +500,65 @@ mod tests {
                     .to_string(),
             ),
         };
-        let xml = releases_xml(&indexer(), &[release], "https://prowlarr.test", "api-key");
+        let xml = releases_xml(
+            &encoded_indexer,
+            &[release],
+            "https://prowlarr.test",
+            "api-key",
+        );
         assert!(!xml.contains("magnet:"));
         assert!(!xml.contains("secret%20key%26more"));
         assert!(!xml.contains("magneturl"));
         assert!(xml.contains("<link>https://indexer.example/details/1</link>"));
+        assert!(contains_secret(
+            "https://tracker.example/api%2Dkey",
+            "api-key"
+        ));
+        assert!(contains_secret(
+            "https://tracker.example/secret%20key/file",
+            "secret key"
+        ));
+        assert!(contains_secret(
+            "https://tracker.example/secret+key/file",
+            "secret key"
+        ));
+        assert!(!contains_secret(
+            "https://tracker.example/other",
+            "secret key"
+        ));
+    }
+
+    #[test]
+    fn ignores_non_magnet_magneturl_attributes() {
+        let mut encoded_indexer = indexer();
+        encoded_indexer.api_key = "api-key".to_string();
+        let release = Release {
+            guid: "guid-non-magnet".to_string(),
+            title: "Non Magnet Attr".to_string(),
+            indexer_id: 7,
+            indexer: "Example".to_string(),
+            size: 10,
+            download_url: None,
+            info_url: None,
+            comment_url: None,
+            publish_date: None,
+            protocol: "torrent".to_string(),
+            categories: vec![2000],
+            seeders: None,
+            leechers: None,
+            magnet_url: Some(
+                "https://tracker.example/download?passkey=leak&apikey=api-key".to_string(),
+            ),
+        };
+        let xml = releases_xml(
+            &encoded_indexer,
+            &[release],
+            "https://prowlarr.test",
+            "api-key",
+        );
+        assert!(!xml.contains("passkey"));
+        assert!(!xml.contains("magneturl"));
+        assert!(!xml.contains("<link>"));
     }
 
     #[test]
