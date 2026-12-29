@@ -97,6 +97,31 @@ pub trait IndexerRepository: Send + Sync {
     async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
 }
 
+/// Indexer configuration captured when a saved-indexer test started. Status updates from
+/// that test only apply while the saved row still matches this snapshot atomically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexerConfigSnapshot {
+    pub id: i64,
+    pub version: i64,
+    pub implementation: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+impl IndexerConfigSnapshot {
+    pub fn from_indexer(indexer: &Indexer) -> Self {
+        Self {
+            id: indexer.id,
+            version: indexer.version,
+            implementation: indexer.implementation.clone(),
+            protocol: indexer.protocol.clone(),
+            base_url: indexer.base_url.clone(),
+            api_key: indexer.api_key.clone(),
+        }
+    }
+}
+
 #[async_trait]
 pub trait IndexerStatusRepository: Send + Sync {
     async fn list(&self) -> Result<Vec<IndexerStatus>, RepositoryError>;
@@ -105,5 +130,12 @@ pub trait IndexerStatusRepository: Send + Sync {
         indexer_id: i64,
     ) -> Result<Option<IndexerStatus>, RepositoryError>;
     async fn upsert(&self, status: &IndexerStatus) -> Result<IndexerStatus, RepositoryError>;
+    /// Upsert only when the saved indexer row still has the snapshot's version and
+    /// implementation, protocol, base URL and API key. Returns whether a row was written.
+    async fn upsert_if_indexer_matches(
+        &self,
+        status: &IndexerStatus,
+        expected: &IndexerConfigSnapshot,
+    ) -> Result<bool, RepositoryError>;
     async fn delete_by_indexer(&self, indexer_id: i64) -> Result<bool, RepositoryError>;
 }

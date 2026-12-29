@@ -6,8 +6,9 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::ServiceError;
+use crate::indexer_search::{IndexerErrorKind, IndexerRequestError};
 use crate::models::IndexerStatus;
-use crate::repositories::{IndexerStatusRepository, RepositoryError};
+use crate::repositories::{IndexerConfigSnapshot, IndexerStatusRepository, RepositoryError};
 
 /// Upstream Prowlarr EscalationBackOff.Periods in seconds, indexed by escalation level.
 const ESCALATION_PERIODS_SECONDS: [i64; 10] =
@@ -93,7 +94,35 @@ impl IndexerStatusService {
         Ok(parse_time(status.disabled_till.as_deref()))
     }
 
-    pub async fn record_success(&self, indexer_id: i64) -> Result<(), RepositoryError> {
+    /// Record a successful request that started at request_started_at. The escalation level
+    /// drops, but an active deadline is only cleared when no failure was recorded after the
+    /// request started (a slow request must not erase a newer rate-limit block).
+    pub async fn record_success(
+        &self,
+        indexer_id: i64,
+        request_started_at: OffsetDateTime,
+    ) -> Result<(), RepositoryError> {
+        self.update_success(indexer_id, request_started_at, None)
+            .await
+    }
+
+    /// Record success for a saved-indexer test only if the saved row still matches the
+    /// configuration snapshot that was tested.
+    pub async fn record_success_if_indexer_matches(
+        &self,
+        snapshot: &IndexerConfigSnapshot,
+        request_started_at: OffsetDateTime,
+    ) -> Result<(), RepositoryError> {
+        self.update_success(snapshot.id, request_started_at, Some(snapshot))
+            .await
+    }
+
+    async fn update_success(
+        &self,
+        indexer_id: i64,
+        request_started_at: OffsetDateTime,
+        expected: Option<&IndexerConfigSnapshot>,
+    ) -> Result<(), RepositoryError> {
         if indexer_id <= 0 {
             return Ok(());
         }
@@ -105,8 +134,12 @@ impl IndexerStatusService {
             return Ok(());
         }
         status.escalation_level -= 1;
-        status.disabled_till = None;
-        self.repository.upsert(&status).await?;
+        let failed_after_start = parse_time(status.most_recent_failure.as_deref())
+            .is_some_and(|failure| failure > request_started_at);
+        if !failed_after_start {
+            status.disabled_till = None;
+        }
+        self.write_status(&status, expected).await?;
         Ok(())
     }
 
@@ -125,6 +158,7 @@ impl IndexerStatusService {
                 escalate: !exact_retry_after,
                 exact_retry_after,
             },
+            None,
         )
         .await
     }
@@ -133,17 +167,25 @@ impl IndexerStatusService {
         self.record_failure(indexer_id, Duration::ZERO, false).await
     }
 
-    /// A connection failure blocks the indexer without escalating the backoff level.
-    pub async fn record_connection_failure(&self, indexer_id: i64) -> Result<(), RepositoryError> {
-        self.update_failure(
-            indexer_id,
-            FailureUpdate {
-                minimum_backoff: Duration::ZERO,
-                escalate: false,
-                exact_retry_after: false,
-            },
-        )
-        .await
+    /// Record the health outcome of a failed indexer request using the shared error policy.
+    pub async fn record_request_error(
+        &self,
+        indexer_id: i64,
+        error: &IndexerRequestError,
+    ) -> Result<(), RepositoryError> {
+        self.update_failure(indexer_id, request_failure_update(error), None)
+            .await
+    }
+
+    /// Record a saved-indexer test failure only if the saved row still matches the
+    /// configuration snapshot that was tested.
+    pub async fn record_request_error_if_indexer_matches(
+        &self,
+        snapshot: &IndexerConfigSnapshot,
+        error: &IndexerRequestError,
+    ) -> Result<(), RepositoryError> {
+        self.update_failure(snapshot.id, request_failure_update(error), Some(snapshot))
+            .await
     }
 
     pub async fn delete_for_indexer(&self, indexer_id: i64) -> Result<(), RepositoryError> {
@@ -155,6 +197,7 @@ impl IndexerStatusService {
         &self,
         indexer_id: i64,
         update: FailureUpdate,
+        expected: Option<&IndexerConfigSnapshot>,
     ) -> Result<(), RepositoryError> {
         if indexer_id <= 0 {
             return Ok(());
@@ -174,8 +217,55 @@ impl IndexerStatusService {
                     disabled_till: None,
                 });
         apply_failure(&mut status, self.started_at, now, update);
-        self.repository.upsert(&status).await?;
+        self.write_status(&status, expected).await?;
         Ok(())
+    }
+
+    async fn write_status(
+        &self,
+        status: &IndexerStatus,
+        expected: Option<&IndexerConfigSnapshot>,
+    ) -> Result<bool, RepositoryError> {
+        match expected {
+            Some(snapshot) => {
+                self.repository
+                    .upsert_if_indexer_matches(status, snapshot)
+                    .await
+            }
+            None => self.repository.upsert(status).await.map(|_| true),
+        }
+    }
+}
+
+fn request_failure_update(error: &IndexerRequestError) -> FailureUpdate {
+    match error.kind() {
+        // A connection failure blocks the indexer without escalating the backoff level.
+        IndexerErrorKind::Connection => FailureUpdate {
+            minimum_backoff: Duration::ZERO,
+            escalate: false,
+            exact_retry_after: false,
+        },
+        IndexerErrorKind::Http {
+            status: 429,
+            retry_after,
+        } => match retry_after {
+            Some(retry_after) => FailureUpdate {
+                minimum_backoff: retry_after,
+                escalate: false,
+                exact_retry_after: true,
+            },
+            // A rate limit without Retry-After blocks for at least the one-hour minimum.
+            None => FailureUpdate {
+                minimum_backoff: Duration::from_secs(3600),
+                escalate: true,
+                exact_retry_after: false,
+            },
+        },
+        _ => FailureUpdate {
+            minimum_backoff: Duration::ZERO,
+            escalate: true,
+            exact_retry_after: false,
+        },
     }
 }
 
@@ -447,6 +537,143 @@ mod tests {
             .expect("load status")
             .expect("status row");
         assert_eq!(stored.escalation_level, 4);
+    }
+
+    #[tokio::test]
+    async fn success_from_request_started_before_a_failure_keeps_the_block() {
+        let pool = crate::db::connect_memory()
+            .await
+            .expect("in-memory database");
+        let indexers = crate::repositories::sqlite::SqliteIndexerRepository::new(pool.clone());
+        let created = indexers
+            .create(
+                crate::repositories::IndexerFields {
+                    name: "Slow".to_string(),
+                    implementation: "newznab".to_string(),
+                    protocol: "usenet".to_string(),
+                    base_url: "https://indexer.example/api".to_string(),
+                    api_key: "secret".to_string(),
+                    categories: Vec::new(),
+                    enable: true,
+                    priority: 25,
+                    app_profile_id: 1,
+                    tags: Vec::new(),
+                },
+                "2026-12-28T11:00:00Z".to_string(),
+                "2026-12-28T11:00:00Z".to_string(),
+                "2026-12-28T11:00:00Z".to_string(),
+            )
+            .await
+            .expect("seed indexer");
+        let repository =
+            Arc::new(crate::repositories::sqlite::SqliteIndexerStatusRepository::new(pool));
+        let service = IndexerStatusService::new(repository.clone());
+
+        let started_before_failure = OffsetDateTime::now_utc();
+        service
+            .record_failure(created.id, Duration::from_secs(632), true)
+            .await
+            .expect("record failure");
+        let blocked = repository
+            .get_by_indexer(created.id)
+            .await
+            .expect("load status")
+            .expect("status row");
+        let deadline = blocked.disabled_till.clone();
+
+        service
+            .record_success(created.id, started_before_failure)
+            .await
+            .expect("record slow success");
+        let stored = repository
+            .get_by_indexer(created.id)
+            .await
+            .expect("load status")
+            .expect("status row");
+        assert_eq!(stored.escalation_level, 0);
+        assert_eq!(stored.disabled_till, deadline);
+
+        // A request started after the failure still decrements the level and clears the block.
+        service
+            .record_failure(created.id, Duration::ZERO, false)
+            .await
+            .expect("record second failure");
+        service
+            .record_success(created.id, OffsetDateTime::now_utc())
+            .await
+            .expect("record fresh success");
+        let stored = repository
+            .get_by_indexer(created.id)
+            .await
+            .expect("load status")
+            .expect("status row");
+        assert_eq!(stored.disabled_till, None);
+    }
+
+    #[tokio::test]
+    async fn saved_test_status_update_requires_the_tested_configuration() {
+        let pool = crate::db::connect_memory()
+            .await
+            .expect("in-memory database");
+        let indexers = crate::repositories::sqlite::SqliteIndexerRepository::new(pool.clone());
+        let fields = |api_key: &str| crate::repositories::IndexerFields {
+            name: "Saved".to_string(),
+            implementation: "newznab".to_string(),
+            protocol: "usenet".to_string(),
+            base_url: "https://indexer.example/api".to_string(),
+            api_key: api_key.to_string(),
+            categories: Vec::new(),
+            enable: true,
+            priority: 25,
+            app_profile_id: 1,
+            tags: Vec::new(),
+        };
+        let created = indexers
+            .create(
+                fields("old-key"),
+                "2026-12-28T11:00:00Z".to_string(),
+                "2026-12-28T11:00:00Z".to_string(),
+                "2026-12-28T11:00:00Z".to_string(),
+            )
+            .await
+            .expect("seed indexer");
+        let snapshot = crate::repositories::IndexerConfigSnapshot::from_indexer(&created);
+        let repository =
+            Arc::new(crate::repositories::sqlite::SqliteIndexerStatusRepository::new(pool));
+        let service = IndexerStatusService::new(repository.clone());
+
+        // The saved key changes while the test is in flight.
+        indexers
+            .update(
+                created.id,
+                fields("new-key"),
+                created.version,
+                "2026-12-28T11:01:00Z".to_string(),
+            )
+            .await
+            .expect("update indexer")
+            .expect("indexer row");
+
+        service
+            .record_request_error_if_indexer_matches(
+                &snapshot,
+                &crate::indexer_search::IndexerRequestError::new(
+                    crate::indexer_search::IndexerErrorKind::Http {
+                        status: 500,
+                        retry_after: None,
+                    },
+                    "indexer returned HTTP 500",
+                ),
+            )
+            .await
+            .expect("conditional failure");
+        assert_eq!(repository.get_by_indexer(created.id).await.unwrap(), None);
+
+        service
+            .record_success_if_indexer_matches(&snapshot, OffsetDateTime::now_utc())
+            .await
+            .expect("conditional success");
+        assert_eq!(repository.get_by_indexer(created.id).await.unwrap(), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use sqlx::SqlitePool;
 use super::map_sqlx;
 use super::rows::IndexerStatusRow;
 use crate::models::IndexerStatus;
-use crate::repositories::{IndexerStatusRepository, RepositoryError};
+use crate::repositories::{IndexerConfigSnapshot, IndexerStatusRepository, RepositoryError};
 
 pub struct SqliteIndexerStatusRepository {
     pool: SqlitePool,
@@ -72,6 +72,46 @@ impl IndexerStatusRepository for SqliteIndexerStatusRepository {
         .map_err(map_sqlx)?;
 
         Ok(row.into())
+    }
+
+    async fn upsert_if_indexer_matches(
+        &self,
+        status: &IndexerStatus,
+        expected: &IndexerConfigSnapshot,
+    ) -> Result<bool, RepositoryError> {
+        // A single statement keeps the configuration check and the status write atomic.
+        let result = sqlx::query(
+            "INSERT INTO indexer_status
+                (indexer_id, initial_failure, most_recent_failure, escalation_level,
+                 disabled_till)
+             SELECT ?, ?, ?, ?, ?
+             WHERE EXISTS (
+                SELECT 1 FROM indexer
+                WHERE id = ? AND version = ? AND implementation = ? AND protocol = ?
+                  AND base_url = ? AND api_key = ?
+             )
+             ON CONFLICT(indexer_id) DO UPDATE SET
+                initial_failure = excluded.initial_failure,
+                most_recent_failure = excluded.most_recent_failure,
+                escalation_level = excluded.escalation_level,
+                disabled_till = excluded.disabled_till",
+        )
+        .bind(status.indexer_id)
+        .bind(&status.initial_failure)
+        .bind(&status.most_recent_failure)
+        .bind(status.escalation_level)
+        .bind(&status.disabled_till)
+        .bind(expected.id)
+        .bind(expected.version)
+        .bind(&expected.implementation)
+        .bind(&expected.protocol)
+        .bind(&expected.base_url)
+        .bind(&expected.api_key)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+
+        Ok(result.rows_affected() > 0)
     }
 
     async fn delete_by_indexer(&self, indexer_id: i64) -> Result<bool, RepositoryError> {

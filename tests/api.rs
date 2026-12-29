@@ -3865,6 +3865,30 @@ async fn retry_after_zero_records_no_block() {
     let again = search(&app, "/api/v1/search?query=matrix").await;
     assert_eq!(again.status(), StatusCode::BAD_GATEWAY);
 
+    // A proxy search still reports the upstream rate limit as HTTP 429 even though the
+    // zero Retry-After left no persisted block deadline.
+    let proxied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=search&q=matrix&apikey={API_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(proxied.headers().get(header::RETRY_AFTER).is_none());
+    let text = response_text(proxied).await;
+    assert!(text.contains("code=\"429\""), "{text}");
+    assert!(
+        response_json(get_authed(&app, "/api/v1/indexerstatus").await)
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
     let origin = upstream.trim_end_matches("/api").to_string();
     let encoded = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("link", &format!("{origin}/nzb/limited"))
