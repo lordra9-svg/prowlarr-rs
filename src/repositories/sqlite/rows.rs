@@ -1,6 +1,6 @@
 use sqlx::FromRow;
 
-use crate::models::{AppIndexerMap, Application, Indexer};
+use crate::models::{AppIndexerMap, Application, Indexer, IndexerStatus};
 
 #[derive(FromRow)]
 pub struct UserRow {
@@ -109,6 +109,29 @@ impl From<IndexerRow> for Indexer {
             added: row.added,
             created_at: row.created_at,
             updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(FromRow)]
+pub struct IndexerStatusRow {
+    pub id: i64,
+    pub indexer_id: i64,
+    pub initial_failure: Option<String>,
+    pub most_recent_failure: Option<String>,
+    pub escalation_level: i32,
+    pub disabled_till: Option<String>,
+}
+
+impl From<IndexerStatusRow> for IndexerStatus {
+    fn from(row: IndexerStatusRow) -> Self {
+        Self {
+            id: row.id,
+            indexer_id: row.indexer_id,
+            initial_failure: row.initial_failure,
+            most_recent_failure: row.most_recent_failure,
+            escalation_level: row.escalation_level,
+            disabled_till: row.disabled_till,
         }
     }
 }

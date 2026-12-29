@@ -3,7 +3,10 @@ pub mod application_sync;
 pub mod applications;
 pub mod auth;
 pub mod dto;
+pub mod health;
 pub mod indexer_resource;
+pub mod indexer_status;
+pub mod indexer_status_resource;
 pub mod indexers;
 pub mod proxy;
 pub mod release_resource;
@@ -29,6 +32,8 @@ pub fn protected_router() -> Router<AppState> {
     Router::new()
         .route("/auth/me", get(auth::me))
         .route("/system/status", get(system::status))
+        .route("/health", get(health::list))
+        .route("/indexerstatus", get(indexer_status::list))
         .route("/indexer", get(indexers::list).post(indexers::create))
         .route("/indexer/test", post(indexers::test_config))
         .route("/indexer/schema", get(indexers::schema))

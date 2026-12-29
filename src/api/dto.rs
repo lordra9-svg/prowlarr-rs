@@ -105,6 +105,7 @@ fn field_int_list(value: Value, property: &str) -> Result<Option<Vec<i32>>, Serv
 impl From<IndexerInputDto> for IndexerInput {
     fn from(input: IndexerInputDto) -> Self {
         Self {
+            id: input.id,
             name: input.name,
             implementation: input.implementation,
             protocol: input.protocol,

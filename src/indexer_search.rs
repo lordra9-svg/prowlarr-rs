@@ -100,6 +100,64 @@ pub fn build_caps_url(indexer: &Indexer) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// How an indexer request failed, used to update indexer health and backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexerErrorKind {
+    /// DNS or connection failure; upstream records this without escalating backoff.
+    Connection,
+    Timeout,
+    Http {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexerRequestError {
+    kind: IndexerErrorKind,
+    message: String,
+}
+
+impl IndexerRequestError {
+    pub(crate) fn new(kind: IndexerErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> IndexerErrorKind {
+        self.kind
+    }
+
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self.kind {
+            IndexerErrorKind::Http { retry_after, .. } => retry_after,
+            _ => None,
+        }
+    }
+
+    pub fn http_status(&self) -> Option<u16> {
+        match self.kind {
+            IndexerErrorKind::Http { status, .. } => Some(status),
+            _ => None,
+        }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        Self::new(IndexerErrorKind::Other, message)
+    }
+}
+
+impl std::fmt::Display for IndexerRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IndexerRequestError {}
+
 pub async fn search_indexer(
     client: &reqwest::Client,
     indexer: &Indexer,
@@ -107,14 +165,17 @@ pub async fn search_indexer(
     limit: u32,
     offset: u32,
     requested_categories: &[i32],
-) -> Result<Vec<Release>, String> {
+) -> Result<Vec<Release>, IndexerRequestError> {
     if indexer.implementation == "cardigann" {
-        return Err("Cardigann definitions are not supported yet".to_string());
+        return Err(IndexerRequestError::other(
+            "Cardigann definitions are not supported yet",
+        ));
     }
 
-    let url = build_search_url(indexer, query, limit, offset, requested_categories)?;
+    let url = build_search_url(indexer, query, limit, offset, requested_categories)
+        .map_err(IndexerRequestError::other)?;
     let body = fetch_xml(client, &url).await?;
-    let mut releases = parse_releases(indexer, &body)?;
+    let mut releases = parse_releases(indexer, &body).map_err(IndexerRequestError::other)?;
     releases.truncate(MAX_RESULTS);
     Ok(releases)
 }
@@ -122,17 +183,19 @@ pub async fn search_indexer(
 pub async fn test_indexer_connection(
     client: &reqwest::Client,
     indexer: &Indexer,
-) -> Result<(), String> {
+) -> Result<(), IndexerRequestError> {
     if indexer.implementation == "cardigann" {
-        return Err("Cardigann definitions are not supported yet".to_string());
+        return Err(IndexerRequestError::other(
+            "Cardigann definitions are not supported yet",
+        ));
     }
 
-    let url = build_caps_url(indexer)?;
+    let url = build_caps_url(indexer).map_err(IndexerRequestError::other)?;
     let body = fetch_xml(client, &url).await?;
-    parse_caps(&body)
+    parse_caps(&body).map_err(IndexerRequestError::other)
 }
 
-async fn fetch_xml(client: &reqwest::Client, url: &str) -> Result<String, String> {
+async fn fetch_xml(client: &reqwest::Client, url: &str) -> Result<String, IndexerRequestError> {
     let response = client
         .get(url)
         .header(
@@ -145,33 +208,79 @@ async fn fetch_xml(client: &reqwest::Client, url: &str) -> Result<String, String
 
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("indexer returned HTTP {}", status.as_u16()));
+        let retry_after = parse_retry_after(response.headers(), time::OffsetDateTime::now_utc());
+        return Err(IndexerRequestError::new(
+            IndexerErrorKind::Http {
+                status: status.as_u16(),
+                retry_after,
+            },
+            format!("indexer returned HTTP {}", status.as_u16()),
+        ));
     }
 
     let mut response = response;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(request_error)? {
         if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(format!(
+            return Err(IndexerRequestError::other(format!(
                 "indexer response exceeds {} bytes",
                 MAX_RESPONSE_BYTES
-            ));
+            )));
         }
         bytes.extend_from_slice(&chunk);
     }
 
-    String::from_utf8(bytes).map_err(|_| "indexer response is not valid UTF-8".to_string())
+    String::from_utf8(bytes)
+        .map_err(|_| IndexerRequestError::other("indexer response is not valid UTF-8"))
 }
 
-pub(crate) fn request_error(error: reqwest::Error) -> String {
+/// Upper bound for a server supplied Retry-After, matching the longest escalation period.
+const MAX_RETRY_AFTER_SECONDS: u64 = 24 * 60 * 60;
+
+pub(crate) fn parse_retry_after(
+    headers: &reqwest::header::HeaderMap,
+    now: time::OffsetDateTime,
+) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        if seconds == 0 {
+            return None;
+        }
+        return Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)));
+    }
+    // HTTP-date values use the IMF-fixdate form with a literal GMT zone, which the strict
+    // RFC 2822 parser rejects; rewrite the zone and parse the remainder.
+    let normalized = value
+        .strip_suffix(" GMT")
+        .map(|prefix| format!("{prefix} +0000"))
+        .unwrap_or_else(|| value.to_string());
+    let when =
+        time::OffsetDateTime::parse(&normalized, &time::format_description::well_known::Rfc2822)
+            .ok()?;
+    let delta = when - now;
+    if delta <= time::Duration::ZERO {
+        return None;
+    }
+    let seconds = u64::try_from(delta.whole_seconds()).ok()?;
+    if seconds == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)))
+}
+
+pub(crate) fn request_error(error: reqwest::Error) -> IndexerRequestError {
     if error.is_timeout() {
-        "request timed out".to_string()
+        IndexerRequestError::new(IndexerErrorKind::Timeout, "request timed out")
     } else if error.is_connect() {
-        "could not connect to indexer".to_string()
+        IndexerRequestError::new(IndexerErrorKind::Connection, "could not connect to indexer")
     } else if error.is_decode() {
-        "could not read indexer response".to_string()
+        IndexerRequestError::other("could not read indexer response")
     } else {
-        "indexer request failed".to_string()
+        IndexerRequestError::other("indexer request failed")
     }
 }
 

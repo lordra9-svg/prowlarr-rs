@@ -6,12 +6,15 @@ use time::OffsetDateTime;
 use crate::repositories::AppIndexerMapRepository;
 use crate::repositories::ApplicationRepository;
 use crate::repositories::IndexerRepository;
+use crate::repositories::IndexerStatusRepository;
 use crate::repositories::auth::AuthRepository;
 use crate::repositories::sqlite::{
     SqliteAppIndexerMapRepository, SqliteApplicationRepository, SqliteAuthRepository,
-    SqliteIndexerRepository,
+    SqliteIndexerRepository, SqliteIndexerStatusRepository,
 };
-use crate::services::{ApplicationService, ApplicationSyncService, AuthService, IndexerService};
+use crate::services::{
+    ApplicationService, ApplicationSyncService, AuthService, IndexerService, IndexerStatusService,
+};
 use crate::state::AppState;
 
 pub async fn sqlite_state(
@@ -30,9 +33,19 @@ pub async fn sqlite_state(
         Arc::new(SqliteApplicationRepository::new(pool.clone()));
     let mapping_repository: Arc<dyn AppIndexerMapRepository> =
         Arc::new(SqliteAppIndexerMapRepository::new(pool.clone()));
+    let status_repository: Arc<dyn IndexerStatusRepository> =
+        Arc::new(SqliteIndexerStatusRepository::new(pool.clone()));
     let auth_repository: Arc<dyn AuthRepository> = Arc::new(SqliteAuthRepository::new(pool));
 
-    let indexers = Arc::new(IndexerService::new(indexer_repository.clone()));
+    let started_at = OffsetDateTime::now_utc();
+    let indexer_statuses = Arc::new(IndexerStatusService::with_started_at(
+        status_repository,
+        started_at,
+    ));
+    let indexers = Arc::new(IndexerService::with_status(
+        indexer_repository.clone(),
+        indexer_statuses.clone(),
+    ));
     let applications = Arc::new(ApplicationService::new(application_repository.clone()));
     let auth = Arc::new(AuthService::new(auth_repository, api_key, secure_cookies));
     let application_sync = Arc::new(ApplicationSyncService::new(
@@ -44,6 +57,7 @@ pub async fn sqlite_state(
 
     AppState::new(
         indexers,
+        indexer_statuses,
         applications,
         application_sync,
         auth,

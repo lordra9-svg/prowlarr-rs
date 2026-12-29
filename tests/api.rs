@@ -199,7 +199,7 @@ async fn system_status_matches_prowlarr_v1_resource() {
     assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(body["databaseType"], "sqLite");
     assert_eq!(body["authentication"], "forms");
-    assert_eq!(body["migrationVersion"], 7);
+    assert_eq!(body["migrationVersion"], 8);
     assert_eq!(body["mode"], "console");
     assert_eq!(body["runtimeName"], "rust");
     assert_eq!(body["isLinux"], cfg!(target_os = "linux"));
@@ -3301,6 +3301,10 @@ async fn proxy_download_redirect_mock() -> Response {
         .into_response()
 }
 
+async fn proxy_download_missing_mock() -> Response {
+    (StatusCode::NOT_FOUND, "no such release").into_response()
+}
+
 #[tokio::test]
 async fn proxy_download_fetches_same_origin_and_rejects_foreign_links() {
     let app = test_app().await;
@@ -3309,7 +3313,8 @@ async fn proxy_download_fetches_same_origin_and_rejects_foreign_links() {
             .route("/api", get(same_origin_newznab_mock))
             .route("/nzb/1", get(proxy_download_mock))
             .route("/nzb/huge", get(proxy_download_huge_mock))
-            .route("/nzb/redirect", get(proxy_download_redirect_mock)),
+            .route("/nzb/redirect", get(proxy_download_redirect_mock))
+            .route("/nzb/missing", get(proxy_download_missing_mock)),
     )
     .await;
     let origin = upstream.trim_end_matches("/api").to_string();
@@ -3375,22 +3380,86 @@ async fn proxy_download_fetches_same_origin_and_rejects_foreign_links() {
     );
     assert_eq!(response_text(download).await, "nzb-bytes");
 
+    // A 404 marks the release unavailable (410 Gone) without counting against indexer health.
+    let missing = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("link", &format!("{origin}/nzb/missing"))
+        .append_pair("apikey", API_KEY)
+        .finish();
+    let missing_response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/download?{missing}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_response.status(), StatusCode::GONE);
+    let missing_text = response_text(missing_response).await;
+    assert!(missing_text.contains("code=\"410\""), "{missing_text}");
+    assert_eq!(
+        response_json(get_authed(&app, "/api/v1/indexerstatus").await).await,
+        json!([])
+    );
+
     for path in ["huge", "redirect"] {
+        // A failed download records an indexer failure, so each path gets an unblocked indexer.
+        let fresh_app = test_app().await;
+        let fresh_indexer = create_full_indexer(
+            &fresh_app,
+            json!({
+                "name": "Download Newznab",
+                "implementation": "newznab",
+                "baseUrl": upstream,
+                "apiKey": "secret-key",
+                "categories": [2000]
+            }),
+        )
+        .await;
+        let fresh_id = fresh_indexer["id"].as_i64().unwrap();
         let encoded = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("link", &format!("{origin}/nzb/{path}"))
             .append_pair("apikey", API_KEY)
             .finish();
-        let failure = app
+        let failure = fresh_app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/{id}/download?{encoded}"))
+                    .uri(format!("/{fresh_id}/download?{encoded}"))
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(failure.status(), StatusCode::BAD_GATEWAY, "{path}");
+
+        // The failure blocks the indexer for later requests, with a Retry-After header.
+        let blocked = fresh_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/{fresh_id}/api?t=caps&apikey={API_KEY}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert!(
+            blocked
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|seconds| (1..=300).contains(&seconds)),
+            "{path}"
+        );
+        assert!(
+            response_text(blocked)
+                .await
+                .contains("Indexer is disabled till")
+        );
     }
 
     let alias = app
@@ -3455,4 +3524,368 @@ async fn proxy_download_fetches_same_origin_and_rejects_foreign_links() {
         .await
         .unwrap();
     assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+}
+
+async fn retry_after_429_mock() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "632")],
+        "slow down",
+    )
+        .into_response()
+}
+
+async fn get_authed(app: &Router, uri: &str) -> Response {
+    app.clone()
+        .oneshot(
+            authed(Request::builder())
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn indexer_status_and_health_require_auth() {
+    let app = test_app().await;
+
+    for uri in ["/api/v1/indexerstatus", "/api/v1/health", "/health"] {
+        let anonymous = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        if uri == "/health" {
+            assert_eq!(anonymous.status(), StatusCode::OK, "{uri}");
+        } else {
+            assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED, "{uri}");
+        }
+    }
+
+    let statuses = get_authed(&app, "/api/v1/indexerstatus").await;
+    assert_eq!(statuses.status(), StatusCode::OK);
+    assert_eq!(response_json(statuses).await, json!([]));
+
+    let health = get_authed(&app, "/api/v1/health").await;
+    assert_eq!(health.status(), StatusCode::OK);
+    assert_eq!(response_json(health).await, json!([]));
+}
+
+#[tokio::test]
+async fn failed_search_blocks_indexer_and_reports_status_and_health() {
+    let app = test_app().await;
+    let working_url = start_mock(Router::new().route("/api", get(newznab_mock))).await;
+    let failing_url = start_mock(Router::new().route("/api", get(failing_mock))).await;
+    let working = create_indexer(&app, "Working", "newznab", &working_url).await;
+    let failing = create_indexer(&app, "Failing", "newznab", &failing_url).await;
+    let working_id = working["id"].as_i64().unwrap();
+    let failing_id = failing["id"].as_i64().unwrap();
+
+    // One failing indexer does not hide results from the working one; it becomes blocked.
+    let first = search(&app, "/api/v1/search?query=matrix").await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(response_json(first).await.as_array().unwrap().len(), 1);
+
+    let statuses = get_authed(&app, "/api/v1/indexerstatus").await;
+    assert_eq!(statuses.status(), StatusCode::OK);
+    let rows = response_json(statuses).await;
+    let row = rows.as_array().unwrap().first().expect("blocked row");
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(row["indexerId"], failing_id);
+    assert!(row["id"].is_i64());
+    assert!(row["initialFailure"].is_string());
+    assert!(row["mostRecentFailure"].is_string());
+    let disabled_till = row["disabledTill"].as_str().expect("disabledTill");
+    let deadline = time::OffsetDateTime::parse(
+        disabled_till,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("RFC3339 disabledTill");
+    let remaining = (deadline - time::OffsetDateTime::now_utc()).whole_seconds();
+    assert!((1..=60).contains(&remaining), "remaining {remaining}");
+
+    let health = get_authed(&app, "/api/v1/health").await;
+    assert_eq!(health.status(), StatusCode::OK);
+    let entries = response_json(health).await;
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["source"], "IndexerStatusCheck");
+    assert_eq!(entries[0]["type"], "warning");
+    assert_eq!(
+        entries[0]["message"],
+        "Indexers unavailable due to failures: Failing"
+    );
+    assert!(
+        entries[0]["wikiUrl"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://wiki.servarr.com/")
+    );
+
+    // The blocked indexer is skipped: only results from the working indexer remain.
+    let partial = search(&app, "/api/v1/search?query=matrix").await;
+    assert_eq!(partial.status(), StatusCode::OK);
+    let releases = response_json(partial).await;
+    let releases = releases.as_array().unwrap();
+    assert_eq!(releases.len(), 1);
+    assert_eq!(releases[0]["indexerId"], working_id);
+
+    // Selecting only the blocked indexer reports it as unavailable.
+    let selected = search(
+        &app,
+        &format!("/api/v1/search?query=matrix&indexerIds={failing_id}"),
+    )
+    .await;
+    assert_eq!(selected.status(), StatusCode::BAD_REQUEST);
+    let body = response_json(selected).await;
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("all selected indexers being unavailable")
+    );
+
+    // The proxy answers 429 with the remaining backoff for every request type.
+    for request_type in ["caps", "search&q=matrix"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/{failing_id}/api?t={request_type}&apikey={API_KEY}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .expect("Retry-After header");
+        assert!(retry_after <= 60, "retry_after {retry_after}");
+        let text = response_text(response).await;
+        assert!(text.contains("code=\"429\""), "{text}");
+        assert!(text.contains("Indexer is disabled till"), "{text}");
+    }
+
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("link", &format!("{failing_url}/nzb/1"))
+        .append_pair("apikey", API_KEY)
+        .finish();
+    let download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{failing_id}/download?{encoded}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(download.headers().get(header::RETRY_AFTER).is_some());
+
+    // Deleting the indexer clears its status row.
+    let deleted = app
+        .clone()
+        .oneshot(
+            authed(Request::delete(format!("/api/v1/indexer/{failing_id}")))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let statuses = get_authed(&app, "/api/v1/indexerstatus").await;
+    assert_eq!(response_json(statuses).await, json!([]));
+    let health = get_authed(&app, "/api/v1/health").await;
+    assert_eq!(response_json(health).await, json!([]));
+}
+
+#[tokio::test]
+async fn rate_limited_search_honors_retry_after_exactly() {
+    let app = test_app().await;
+    let limited_url = start_mock(Router::new().route("/api", get(retry_after_429_mock))).await;
+    let indexer = create_indexer(&app, "Limited", "newznab", &limited_url).await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    let response = search(&app, "/api/v1/search?query=matrix").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        response_json(response).await["message"]
+            .as_str()
+            .unwrap()
+            .contains("indexer returned HTTP 429")
+    );
+
+    let statuses = get_authed(&app, "/api/v1/indexerstatus").await;
+    let rows = response_json(statuses).await;
+    let row = &rows.as_array().unwrap()[0];
+    let deadline = time::OffsetDateTime::parse(
+        row["disabledTill"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let remaining = (deadline - time::OffsetDateTime::now_utc()).whole_seconds();
+    assert!((620..=632).contains(&remaining), "remaining {remaining}");
+
+    let proxied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/api?t=search&q=matrix&apikey={API_KEY}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proxied.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after = proxied
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("Retry-After header");
+    assert!(
+        (620..=632).contains(&retry_after),
+        "retry_after {retry_after}"
+    );
+}
+
+#[tokio::test]
+async fn all_failing_indexers_report_a_health_error() {
+    let app = test_app().await;
+    let failing_url = start_mock(Router::new().route("/api", get(failing_mock))).await;
+    create_indexer(&app, "Failing Only", "newznab", &failing_url).await;
+
+    let response = search(&app, "/api/v1/search?query=matrix").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+
+    let health = get_authed(&app, "/api/v1/health").await;
+    let entries = response_json(health).await;
+    let entries = entries.as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["source"], "IndexerStatusCheck");
+    assert_eq!(entries[0]["type"], "error");
+    assert_eq!(
+        entries[0]["message"],
+        "All indexers are unavailable due to failures"
+    );
+}
+
+#[tokio::test]
+async fn proxy_download_rate_limit_records_backoff_and_returns_429() {
+    let app = test_app().await;
+    let upstream = start_mock(
+        Router::new()
+            .route("/api", get(same_origin_newznab_mock))
+            .route("/nzb/limited", get(retry_after_429_mock)),
+    )
+    .await;
+    let origin = upstream.trim_end_matches("/api").to_string();
+    let indexer = create_full_indexer(
+        &app,
+        json!({
+            "name": "Limited Download",
+            "implementation": "newznab",
+            "baseUrl": upstream,
+            "apiKey": "secret-key",
+            "categories": [2000]
+        }),
+    )
+    .await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("link", &format!("{origin}/nzb/limited"))
+        .append_pair("apikey", API_KEY)
+        .finish();
+    let download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/download?{encoded}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(download.headers().get(header::RETRY_AFTER).unwrap(), "632");
+    let text = response_text(download).await;
+    assert!(text.contains("code=\"429\""), "{text}");
+
+    let statuses = get_authed(&app, "/api/v1/indexerstatus").await;
+    let rows = response_json(statuses).await;
+    let row = &rows.as_array().unwrap()[0];
+    let deadline = time::OffsetDateTime::parse(
+        row["disabledTill"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let remaining = (deadline - time::OffsetDateTime::now_utc()).whole_seconds();
+    assert!((620..=632).contains(&remaining), "remaining {remaining}");
+}
+
+#[tokio::test]
+async fn saved_indexer_test_failure_records_status() {
+    let app = test_app().await;
+    let failing_url = start_mock(Router::new().route("/api", get(failing_mock))).await;
+    let indexer = create_indexer(&app, "Saved", "newznab", &failing_url).await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    // Testing a saved indexer against a failing base URL records a failure for that id.
+    let failed = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/indexer/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "name": "Saved",
+                        "implementation": "newznab",
+                        "baseUrl": failing_url,
+                        "apiKey": "secret-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.status(), StatusCode::BAD_REQUEST);
+    let statuses = get_authed(&app, "/api/v1/indexerstatus").await;
+    let rows = response_json(statuses).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["indexerId"], id);
+
+    // An unsaved test configuration has no id and records nothing.
+    let unsaved = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/indexer/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "name": "Unsaved",
+                        "implementation": "newznab",
+                        "baseUrl": failing_url,
+                        "apiKey": "key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unsaved.status(), StatusCode::BAD_REQUEST);
+    let statuses = get_authed(&app, "/api/v1/indexerstatus").await;
+    assert_eq!(response_json(statuses).await.as_array().unwrap().len(), 1);
 }

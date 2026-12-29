@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use crate::models::{AppIndexerMap, Application, Indexer};
+use crate::models::{AppIndexerMap, Application, Indexer, IndexerStatus};
 
 pub mod auth;
 pub mod sqlite;
@@ -95,4 +95,15 @@ pub trait IndexerRepository: Send + Sync {
         updated_at: String,
     ) -> Result<Option<Indexer>, RepositoryError>;
     async fn delete(&self, id: i64) -> Result<bool, RepositoryError>;
+}
+
+#[async_trait]
+pub trait IndexerStatusRepository: Send + Sync {
+    async fn list(&self) -> Result<Vec<IndexerStatus>, RepositoryError>;
+    async fn get_by_indexer(
+        &self,
+        indexer_id: i64,
+    ) -> Result<Option<IndexerStatus>, RepositoryError>;
+    async fn upsert(&self, status: &IndexerStatus) -> Result<IndexerStatus, RepositoryError>;
+    async fn delete_by_indexer(&self, indexer_id: i64) -> Result<bool, RepositoryError>;
 }

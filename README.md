@@ -12,7 +12,8 @@ The public API targets Prowlarr's `/api/v1` base path. Implemented in this basel
 - `GET /api/v1/indexer/schema` and `POST /api/v1/indexer/test` (configuration validation + remote caps check)
 - `GET /api/v1/search` with query/indexer/limit/offset validation
 - Newznab/Torznab HTTP search transport with RSS/XML release parsing (size, categories, seeders/leechers, magnet links, publish date and download/info URLs)
-- Partial search results when one indexer fails; 502 when all selected indexers fail
+- Partial search results when one indexer fails; 502 when all selected indexers fail; indexers in failure backoff are skipped, and selecting only blocked indexers returns 400
+- Indexer health and status: `GET /api/v1/indexerstatus` (blocked indexers with `disabledTill` and failure times) and `GET /api/v1/health` (short-term and 6-hour long-term failure warnings), with escalation backoff and `Retry-After` handling across search, saved-indexer tests, downloads and the proxy routes
 - Application profiles for Radarr/Sonarr/Lidarr/Readarr: `GET/POST /api/v1/applications`, `GET/PUT/DELETE /api/v1/applications/{id}`, `GET /api/v1/applications/schema`, and `POST /api/v1/applications/test` (connection test against the remote native system-status endpoint; masked keys and re-key on base URL change)
 - Application sync push: `POST /api/v1/applications/sync` (optional `{"forceSync": true}`) pushes enabled Newznab/Torznab indexers to saved application profiles using `syncLevel` (`addOnly`/`fullSync`), tag intersections and category filters, tracks remote ids in `app_indexer_map`, and removes remote indexers on full sync when a local indexer is deleted or no longer matches
 - Per-indexer Newznab/Torznab proxy at `GET /{id}/api` and `GET /api/v1/indexer/{id}/newznab` with `t=caps` and `t=search|tvsearch|movie|music|book` (query `apikey` or `X-Api-Key`, with `q` optional for recent feeds); RSS HTTP(S) links and enclosures point at the same-origin download proxy `GET /{id}/download?link=...&apikey=...` (magnet links stay direct), which only fetches URLs from the configured indexer's origin and caps downloads at 64 MiB
@@ -21,7 +22,7 @@ The public API targets Prowlarr's `/api/v1` base path. Implemented in this basel
 Planned next:
 
 - Cardigann definitions and definition updates
-- FlareSolverr support, health checks, indexer backoff and scheduled sync commands
+- FlareSolverr support and scheduled sync commands
 - Shared core extraction into a multi-app workspace and unified media app
 
 ## Run
@@ -83,7 +84,7 @@ commits, stop the new server first, then restore the snapshot that matches how i
   **and saved WAL** (and `-shm` if present) back together. Do not delete the restored WAL; it may
   hold committed transactions. Verify with `PRAGMA integrity_check;`.
 
-Migration `0006` is additive: it adds `tags` to indexers (default empty) and creates the `app_indexer_map` table for sync state, so existing indexer credentials are preserved. Applications with no tags continue to sync all matching indexers. Migration `0007` adds the mapping destination and Prowlarr URL columns and backfills them from each profile's `baseUrl` and `prowlarrUrl`, so mappings are scoped to the application server they were created against and remain owned across Prowlarr URL changes.
+Migration `0006` is additive: it adds `tags` to indexers (default empty) and creates the `app_indexer_map` table for sync state, so existing indexer credentials are preserved. Applications with no tags continue to sync all matching indexers. Migration `0007` adds the mapping destination and Prowlarr URL columns and backfills them from each profile's `baseUrl` and `prowlarrUrl`, so mappings are scoped to the application server they were created against and remain owned across Prowlarr URL changes. Migration `0008` is additive: it creates the `indexer_status` table used for failure backoff and health reporting.
 
 Then start the old binary. The old binary otherwise rejects the newer `_sqlx_migrations` ledger.
 Never edit or delete migration rows in place, and do not restore an unverified backup.

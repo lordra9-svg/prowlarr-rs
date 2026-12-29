@@ -1,12 +1,17 @@
 pub mod application_sync;
 pub mod applications;
 pub mod auth;
+pub mod indexer_health;
+pub mod indexer_status;
 pub mod indexers;
 
 pub use application_sync::{ApplicationSyncService, ApplicationSyncSummary};
 pub use applications::{ApplicationService, ApplicationTestResult};
 pub use auth::{AuthService, AuthStatus, AuthUser};
+pub use indexer_status::IndexerStatusService;
 pub use indexers::{IndexerService, IndexerTestResult};
+
+use std::time::Duration;
 
 use serde::Serialize;
 use time::OffsetDateTime;
@@ -54,6 +59,13 @@ pub enum ServiceError {
     NotImplemented(String),
     #[error("bad gateway: {0}")]
     BadGateway(String),
+    #[error("gone: {0}")]
+    Gone(String),
+    #[error("too many requests: {message}")]
+    TooManyRequests {
+        message: String,
+        retry_after: Option<Duration>,
+    },
     #[error("unauthorized: {0}")]
     Unauthorized(String),
     #[error(transparent)]
