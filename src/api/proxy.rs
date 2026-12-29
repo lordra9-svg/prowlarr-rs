@@ -4,10 +4,13 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
+use time::OffsetDateTime;
+
 use crate::AppState;
 use crate::indexer_proxy;
 use crate::models::Indexer;
 use crate::services::ServiceError;
+use crate::services::indexer_status::{disabled_message, retry_after_seconds};
 
 pub async fn newznab(
     State(state): State<AppState>,
@@ -23,6 +26,10 @@ pub async fn newznab(
         Ok(indexer) => indexer,
         Err(response) => return response,
     };
+    let now = OffsetDateTime::now_utc();
+    if let Some(response) = blocked_response(&state, id, now).await {
+        return response;
+    }
 
     let Some(request_type) = params
         .get("t")
@@ -100,6 +107,11 @@ pub async fn newznab(
                             indexer_proxy::matches_categories(release, &requested_categories)
                         })
                         .collect::<Vec<_>>();
+                    if let Some(response) =
+                        blocked_response_after_search(&state, id, OffsetDateTime::now_utc()).await
+                    {
+                        return response;
+                    }
                     let proxy_base = proxy_base_url(&state, &headers).unwrap_or_default();
                     xml_response(
                         StatusCode::OK,
@@ -111,7 +123,14 @@ pub async fn newznab(
                         ),
                     )
                 }
-                Err(error) => proxy_error(error),
+                Err(error) => {
+                    if let Some(response) =
+                        blocked_response_after_search(&state, id, OffsetDateTime::now_utc()).await
+                    {
+                        return response;
+                    }
+                    proxy_error(error)
+                }
             }
         }
         other => xml_response(
@@ -135,6 +154,11 @@ pub async fn download(
         Ok(indexer) => indexer,
         Err(response) => return response,
     };
+    if let Some(response) = blocked_response(&state, id, OffsetDateTime::now_utc()).await {
+        return response;
+    }
+    // The service re-checks the backoff window after acquiring a download slot and returns
+    // 429 if the indexer became blocked while this request waited.
     let Some(link) = params
         .get("link")
         .map(String::as_str)
@@ -205,6 +229,49 @@ async fn authorize(
             indexer_proxy::error_xml(900, "Authentication unavailable"),
         )),
     }
+}
+
+async fn blocked_response(state: &AppState, id: i64, now: OffsetDateTime) -> Option<Response> {
+    match state.indexer_statuses.blocked_until(id, now).await {
+        Ok(deadline) => deadline.map(|deadline| blocked_xml(deadline, now)),
+        Err(error) => {
+            tracing::warn!(indexer_id = id, %error, "could not load indexer status");
+            Some(xml_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                indexer_proxy::error_xml(900, "Could not load indexer status"),
+            ))
+        }
+    }
+}
+
+/// Post-search block check: returns 429 when the indexer became blocked while the search ran,
+/// but a status-lookup failure must not replace completed search results or mask the error.
+async fn blocked_response_after_search(
+    state: &AppState,
+    id: i64,
+    now: OffsetDateTime,
+) -> Option<Response> {
+    match state.indexer_statuses.blocked_until(id, now).await {
+        Ok(deadline) => deadline.map(|deadline| blocked_xml(deadline, now)),
+        Err(error) => {
+            tracing::warn!(indexer_id = id, %error, "could not load indexer status after search");
+            None
+        }
+    }
+}
+
+fn blocked_xml(deadline: OffsetDateTime, now: OffsetDateTime) -> Response {
+    let retry_after = retry_after_seconds(deadline, now);
+    let mut response = xml_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        indexer_proxy::error_xml(429, &disabled_message(deadline)),
+    );
+    if retry_after > 0
+        && let Ok(value) = HeaderValue::from_str(&retry_after.to_string())
+    {
+        response.headers_mut().insert("retry-after", value);
+    }
+    response
 }
 
 async fn enabled_indexer(state: &AppState, id: i64) -> Result<Indexer, Response> {
@@ -307,6 +374,26 @@ fn proxy_error(error: ServiceError) -> Response {
             StatusCode::BAD_GATEWAY,
             indexer_proxy::error_xml(900, &message),
         ),
+        ServiceError::Gone(message) => {
+            xml_response(StatusCode::GONE, indexer_proxy::error_xml(410, &message))
+        }
+        ServiceError::TooManyRequests {
+            message,
+            retry_after,
+        } => {
+            let mut response = xml_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                indexer_proxy::error_xml(429, &message),
+            );
+            if let Some(seconds) = retry_after
+                .map(|duration| duration.as_secs())
+                .filter(|seconds| *seconds > 0)
+                && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+            {
+                response.headers_mut().insert("retry-after", value);
+            }
+            response
+        }
         ServiceError::NotFound(_) => xml_response(
             StatusCode::NOT_FOUND,
             indexer_proxy::error_xml(100, "Indexer Not Found"),

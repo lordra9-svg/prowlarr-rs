@@ -1,16 +1,21 @@
+use std::collections::HashMap;
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
 use servarr_secret::is_masked_secret;
+use time::OffsetDateTime;
 
-use super::{ServiceError, ValidationError, now_rfc3339};
-use crate::indexer_search;
+use super::indexer_status::{disabled_message, retry_after_seconds};
+use super::{IndexerStatusService, ServiceError, ValidationError, now_rfc3339};
+use crate::indexer_search::{self, IndexerRequestError};
 use crate::models::{Indexer, Release};
 use crate::repositories::{IndexerFields, IndexerRepository, RepositoryError};
 
 #[derive(Debug, Clone, Default)]
 pub struct IndexerInput {
+    pub id: Option<i64>,
     pub name: Option<String>,
     pub implementation: Option<String>,
     pub protocol: Option<String>,
@@ -41,22 +46,65 @@ pub struct ProxySearchResult {
     pub releases: Vec<Release>,
 }
 
+struct SearchDispatchOutcome {
+    releases: Vec<Release>,
+    matched_indexers: Vec<Indexer>,
+}
+
 pub struct IndexerService {
     repository: Arc<dyn IndexerRepository>,
+    statuses: Option<Arc<IndexerStatusService>>,
     client: reqwest::Client,
     search_slots: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
     download_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    search_wait_signal: Option<Arc<tokio::sync::Notify>>,
+}
+
+/// Failure reported by a search worker, distinguishing upstream failures (which update
+/// indexer health) from local scheduling failures.
+enum SearchTaskError {
+    Request(IndexerRequestError),
+    Local(&'static str),
+    Skipped,
+}
+
+impl fmt::Display for SearchTaskError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(error) => error.fmt(formatter),
+            Self::Local(message) => formatter.write_str(message),
+            Self::Skipped => formatter.write_str("indexer is blocked by failure backoff"),
+        }
+    }
 }
 
 impl IndexerService {
     pub fn new(repository: Arc<dyn IndexerRepository>) -> Self {
+        Self::build(repository, None)
+    }
+
+    pub fn with_status(
+        repository: Arc<dyn IndexerRepository>,
+        statuses: Arc<IndexerStatusService>,
+    ) -> Self {
+        Self::build(repository, Some(statuses))
+    }
+
+    fn build(
+        repository: Arc<dyn IndexerRepository>,
+        statuses: Option<Arc<IndexerStatusService>>,
+    ) -> Self {
         Self {
             repository,
+            statuses,
             client: indexer_search::build_http_client(),
             search_slots: Arc::new(tokio::sync::Semaphore::new(SEARCH_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
             download_slots: Arc::new(tokio::sync::Semaphore::new(DOWNLOAD_CONCURRENCY)),
+            #[cfg(test)]
+            search_wait_signal: None,
         }
     }
 
@@ -156,6 +204,11 @@ impl IndexerService {
 
     pub async fn delete(&self, id: i64) -> Result<(), ServiceError> {
         if self.repository.delete(id).await? {
+            if let Some(statuses) = &self.statuses
+                && let Err(error) = statuses.delete_for_indexer(id).await
+            {
+                tracing::warn!(indexer_id = id, %error, "could not delete indexer status");
+            }
             Ok(())
         } else {
             Err(ServiceError::NotFound(format!(
@@ -169,7 +222,21 @@ impl IndexerService {
         &self,
         input: IndexerInput,
     ) -> Result<IndexerTestResult, ServiceError> {
+        let input_id = input.id.filter(|id| *id > 0);
         let fields = validate_create(input)?;
+        // Only a test of the saved configuration itself may update that indexer's status.
+        let saved = match input_id {
+            Some(id) => self.repository.get(id).await?.filter(|saved| {
+                saved.implementation == fields.implementation
+                    && saved.protocol == fields.protocol
+                    && saved.base_url == fields.base_url
+                    && saved.api_key == fields.api_key
+            }),
+            None => None,
+        };
+        let saved_snapshot = saved
+            .as_ref()
+            .map(crate::repositories::IndexerConfigSnapshot::from_indexer);
         let indexer = Indexer {
             id: 0,
             version: 0,
@@ -209,16 +276,35 @@ impl IndexerService {
                 }
             };
 
+        let request_started_at = OffsetDateTime::now_utc();
         match indexer_search::test_indexer_connection(&self.client, &indexer).await {
-            Ok(()) => Ok(IndexerTestResult {
-                valid: true,
-                tested: true,
-                message: "Connection successful".to_string(),
-            }),
-            Err(error) => Err(ServiceError::Validation(vec![ValidationError::new(
-                "baseUrl",
-                format!("Could not connect to indexer: {error}"),
-            )])),
+            Ok(()) => {
+                if let (Some(statuses), Some(snapshot)) = (&self.statuses, &saved_snapshot)
+                    && let Err(error) = statuses
+                        .record_success_if_indexer_matches(snapshot, request_started_at)
+                        .await
+                {
+                    tracing::warn!(indexer_id = snapshot.id, %error, "could not record indexer success");
+                }
+                Ok(IndexerTestResult {
+                    valid: true,
+                    tested: true,
+                    message: "Connection successful".to_string(),
+                })
+            }
+            Err(error) => {
+                if let (Some(statuses), Some(snapshot)) = (&self.statuses, &saved_snapshot)
+                    && let Err(record_error) = statuses
+                        .record_request_error_if_indexer_matches(snapshot, &error)
+                        .await
+                {
+                    tracing::warn!(indexer_id = snapshot.id, %record_error, "could not record indexer failure");
+                }
+                Err(ServiceError::Validation(vec![ValidationError::new(
+                    "baseUrl",
+                    format!("Could not connect to indexer: {error}"),
+                )]))
+            }
         }
     }
 
@@ -266,13 +352,41 @@ impl IndexerService {
             }
         };
 
-        let mut response = self.client.get(requested).send().await.map_err(|error| {
-            let reason = indexer_search::request_error(error);
-            tracing::warn!(indexer_id = indexer.id, %reason, "indexer download request failed");
-            ServiceError::BadGateway("download request failed".to_string())
-        })?;
+        if let Some(deadline) = self.blocked_deadline(indexer.id).await {
+            return Err(self.blocked_error(deadline));
+        }
+
+        let request_started_at = OffsetDateTime::now_utc();
+        let mut response = match self.client.get(requested).send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let reason = indexer_search::request_error(error);
+                tracing::warn!(indexer_id = indexer.id, %reason, "indexer download request failed");
+                self.record_request_error(indexer.id, &reason).await;
+                return Err(ServiceError::BadGateway(
+                    "download request failed".to_string(),
+                ));
+            }
+        };
         let status = response.status();
         if !status.is_success() {
+            if status.as_u16() == 404 {
+                // A missing release is not an indexer failure, matching upstream ReleaseUnavailableException.
+                return Err(ServiceError::Gone("Download failed".to_string()));
+            }
+            if status.as_u16() == 429 {
+                let retry_after = indexer_search::parse_retry_after(
+                    response.headers(),
+                    OffsetDateTime::now_utc(),
+                );
+                self.record_download_throttled(indexer.id, retry_after)
+                    .await;
+                return Err(ServiceError::TooManyRequests {
+                    message: "Download failed".to_string(),
+                    retry_after,
+                });
+            }
+            self.record_failure_default(indexer.id).await;
             return Err(ServiceError::BadGateway(format!(
                 "indexer download returned HTTP {}",
                 status.as_u16()
@@ -282,24 +396,36 @@ impl IndexerService {
             .content_length()
             .is_some_and(|length| length > MAX_DOWNLOAD_BYTES as u64)
         {
+            self.record_failure_default(indexer.id).await;
             return Err(ServiceError::BadGateway(
                 "indexer download was too large".to_string(),
             ));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|error| {
-            let reason = indexer_search::request_error(error);
-            tracing::warn!(indexer_id = indexer.id, %reason, "indexer download stream failed");
-            ServiceError::BadGateway("could not read indexer download".to_string())
-        })? {
-            if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
-                return Err(ServiceError::BadGateway(
-                    "indexer download was too large".to_string(),
-                ));
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+                        self.record_failure_default(indexer.id).await;
+                        return Err(ServiceError::BadGateway(
+                            "indexer download was too large".to_string(),
+                        ));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let reason = indexer_search::request_error(error);
+                    tracing::warn!(indexer_id = indexer.id, %reason, "indexer download stream failed");
+                    self.record_request_error(indexer.id, &reason).await;
+                    return Err(ServiceError::BadGateway(
+                        "could not read indexer download".to_string(),
+                    ));
+                }
             }
-            bytes.extend_from_slice(&chunk);
         }
 
+        self.record_success(indexer.id, request_started_at).await;
         Ok(DownloadFile { bytes })
     }
 
@@ -316,7 +442,7 @@ impl IndexerService {
     ) -> Result<Vec<Release>, ServiceError> {
         self.search_impl(query, indexer_ids, limit, offset, None, false)
             .await
-            .map(|(releases, _)| releases)
+            .map(|outcome| outcome.releases)
     }
 
     pub async fn search_with_categories(
@@ -336,7 +462,7 @@ impl IndexerService {
             false,
         )
         .await
-        .map(|(releases, _)| releases)
+        .map(|outcome| outcome.releases)
     }
 
     /// Proxy search path: category-only recent-feed requests from remote applications may omit
@@ -359,9 +485,12 @@ impl IndexerService {
             true,
         )
         .await
-        .map(|(releases, matched)| ProxySearchResult {
-            indexer: matched.into_iter().find(|indexer| indexer.id == indexer_id),
-            releases,
+        .map(|outcome| ProxySearchResult {
+            indexer: outcome
+                .matched_indexers
+                .into_iter()
+                .find(|indexer| indexer.id == indexer_id),
+            releases: outcome.releases,
         })
     }
 
@@ -372,12 +501,12 @@ impl IndexerService {
         limit: Option<u32>,
         offset: Option<u32>,
         requested_categories: Option<&[i32]>,
-        allow_empty_query: bool,
-    ) -> Result<(Vec<Release>, Vec<Indexer>), ServiceError> {
+        proxy: bool,
+    ) -> Result<SearchDispatchOutcome, ServiceError> {
         let mut errors = Vec::new();
         let query = query.unwrap_or_default().trim();
         if query.is_empty() {
-            if !allow_empty_query {
+            if !proxy {
                 errors.push(ValidationError::new("query", "Search query is required"));
             }
         } else if query.chars().count() > 200 {
@@ -425,7 +554,7 @@ impl IndexerService {
             return Err(ServiceError::Validation(errors));
         }
 
-        let matching: Vec<Indexer> = self
+        let mut matching: Vec<Indexer> = self
             .repository
             .list()
             .await?
@@ -438,31 +567,58 @@ impl IndexerService {
             })
             .collect();
 
+        // Temporarily ignore indexers that are still in their failure backoff window.
+        let blocked = self.blocked_map(OffsetDateTime::now_utc()).await;
+        let selected_enabled = matching.len();
+        matching.retain(|indexer| !blocked.contains_key(&indexer.id));
         if matching.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            if !proxy && selected_ids.is_some() && selected_enabled > 0 {
+                return Err(selected_indexers_unavailable());
+            }
+            return Ok(SearchDispatchOutcome {
+                releases: Vec::new(),
+                matched_indexers: Vec::new(),
+            });
         }
 
+        let explicit_selection = !proxy && selected_ids.is_some();
         let matched_indexers = matching.clone();
         let requested_categories = requested_categories.unwrap_or_default().to_vec();
         let mut tasks = tokio::task::JoinSet::new();
         for indexer in matching {
             let semaphore = self.search_slots.clone();
             let repository = self.repository.clone();
+            let statuses = self.statuses.clone();
             let client = self.client.clone();
             let query = query.to_string();
             let offset = offset.unwrap_or(0);
             let requested_categories = requested_categories.clone();
+            #[cfg(test)]
+            let search_wait_signal = self.search_wait_signal.clone();
             tasks.spawn(async move {
+                #[cfg(test)]
+                if let Some(signal) = &search_wait_signal {
+                    signal.notify_one();
+                }
                 let _permit =
                     match tokio::time::timeout(SEARCH_SLOT_WAIT, semaphore.acquire_owned()).await {
                         Ok(Ok(permit)) => permit,
                         Ok(Err(_)) => {
-                            return (indexer.name, Err("search limiter was closed".to_string()));
+                            return (
+                                indexer.id,
+                                indexer.name,
+                                OffsetDateTime::now_utc(),
+                                Err(SearchTaskError::Local("search limiter was closed")),
+                            );
                         }
                         Err(_) => {
                             return (
+                                indexer.id,
                                 indexer.name,
-                                Err("timed out waiting for a search slot".to_string()),
+                                OffsetDateTime::now_utc(),
+                                Err(SearchTaskError::Local(
+                                    "timed out waiting for a search slot",
+                                )),
                             );
                         }
                     };
@@ -472,18 +628,45 @@ impl IndexerService {
                     Ok(Some(current)) if current.enable && current.version == indexer.version => {}
                     Ok(_) => {
                         return (
+                            indexer.id,
                             indexer.name,
-                            Err("indexer changed before the request was sent".to_string()),
+                            OffsetDateTime::now_utc(),
+                            Err(SearchTaskError::Local(
+                                "indexer changed before the request was sent",
+                            )),
                         );
                     }
                     Err(_) => {
                         return (
+                            indexer.id,
                             indexer.name,
-                            Err("could not reload indexer settings".to_string()),
+                            OffsetDateTime::now_utc(),
+                            Err(SearchTaskError::Local("could not reload indexer settings")),
                         );
                     }
                 }
-                let result = indexer_search::search_indexer(
+                // Another request may have recorded a rate limit while this task waited for its
+                // permit; do not send queued work to an indexer that is now blocked.
+                if let Some(statuses) = &statuses
+                    && matches!(
+                        statuses
+                            .blocked_until(indexer.id, OffsetDateTime::now_utc())
+                            .await,
+                        Ok(Some(_))
+                    )
+                {
+                    return (
+                        indexer.id,
+                        indexer.name,
+                        OffsetDateTime::now_utc(),
+                        Err(SearchTaskError::Skipped),
+                    );
+                }
+                let started_at = OffsetDateTime::now_utc();
+                // Record a failed request while this worker still holds its permit, so a queued
+                // search cannot acquire the slot, pass the blocked-status check and contact an
+                // indexer that just returned HTTP 429 before its backoff is stored.
+                let result = match indexer_search::search_indexer(
                     &client,
                     &indexer,
                     &query,
@@ -491,22 +674,52 @@ impl IndexerService {
                     offset,
                     &requested_categories,
                 )
-                .await;
-                (indexer.name, result)
+                .await
+                {
+                    Ok(releases) => Ok(releases),
+                    Err(error) => {
+                        if let Some(statuses) = &statuses
+                            && let Err(record_error) =
+                                statuses.record_request_error(indexer.id, &error).await
+                        {
+                            tracing::warn!(
+                                indexer_id = indexer.id,
+                                %record_error,
+                                "could not record indexer failure"
+                            );
+                        }
+                        Err(SearchTaskError::Request(error))
+                    }
+                };
+                (indexer.id, indexer.name, started_at, result)
             });
         }
 
         let mut successes = 0usize;
+        let mut skipped = 0usize;
+        let mut throttled: Option<Option<Duration>> = None;
         let mut results = Vec::new();
         let mut failures = Vec::new();
         while let Some(joined) = tasks.join_next().await {
             match joined {
-                Ok((_, Ok(mut releases))) => {
+                Ok((indexer_id, _, started_at, Ok(mut releases))) => {
                     successes += 1;
+                    self.record_success(indexer_id, started_at).await;
                     results.append(&mut releases);
                 }
-                Ok((name, Err(error))) => {
+                Ok((_, name, _, Err(SearchTaskError::Request(error)))) => {
                     tracing::warn!(indexer = %name, %error, "indexer search failed");
+                    if error.http_status() == Some(429) {
+                        throttled = Some(error.retry_after());
+                    }
+                    failures.push(format!("{name}: {error}"));
+                }
+                Ok((_, name, _, Err(SearchTaskError::Skipped))) => {
+                    skipped += 1;
+                    tracing::debug!(indexer = %name, "indexer search skipped after backoff started");
+                }
+                Ok((_, name, _, Err(SearchTaskError::Local(error)))) => {
+                    tracing::warn!(indexer = %name, %error, "indexer search could not run");
                     failures.push(format!("{name}: {error}"));
                 }
                 Err(error) => {
@@ -521,14 +734,100 @@ impl IndexerService {
             }
         }
 
+        if successes == 0 && failures.is_empty() && explicit_selection && skipped > 0 {
+            // Every explicitly selected indexer became blocked while waiting for a slot.
+            return Err(selected_indexers_unavailable());
+        }
         if successes == 0 && !failures.is_empty() {
-            return Err(ServiceError::BadGateway(format!(
-                "search failed: {}",
-                failures.join("; ")
-            )));
+            let message = format!("search failed: {}", failures.join("; "));
+            if proxy && let Some(retry_after) = throttled {
+                return Err(ServiceError::TooManyRequests {
+                    message,
+                    retry_after,
+                });
+            }
+            return Err(ServiceError::BadGateway(message));
         }
 
-        Ok((results, matched_indexers))
+        Ok(SearchDispatchOutcome {
+            releases: results,
+            matched_indexers,
+        })
+    }
+
+    async fn blocked_map(&self, now: OffsetDateTime) -> HashMap<i64, OffsetDateTime> {
+        let Some(statuses) = &self.statuses else {
+            return HashMap::new();
+        };
+        match statuses.blocked_map(now).await {
+            Ok(map) => map,
+            Err(error) => {
+                tracing::warn!(%error, "could not load blocked indexer status");
+                HashMap::new()
+            }
+        }
+    }
+
+    async fn record_success(&self, indexer_id: i64, started_at: OffsetDateTime) {
+        let Some(statuses) = &self.statuses else {
+            return;
+        };
+        if let Err(error) = statuses.record_success(indexer_id, started_at).await {
+            tracing::warn!(indexer_id, %error, "could not record indexer success");
+        }
+    }
+
+    async fn record_failure_default(&self, indexer_id: i64) {
+        let Some(statuses) = &self.statuses else {
+            return;
+        };
+        if let Err(error) = statuses.record_failure_default(indexer_id).await {
+            tracing::warn!(indexer_id, %error, "could not record indexer failure");
+        }
+    }
+
+    async fn blocked_deadline(&self, indexer_id: i64) -> Option<OffsetDateTime> {
+        let statuses = self.statuses.as_ref()?;
+        match statuses
+            .blocked_until(indexer_id, OffsetDateTime::now_utc())
+            .await
+        {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                tracing::warn!(indexer_id, %error, "could not load indexer status");
+                None
+            }
+        }
+    }
+
+    fn blocked_error(&self, deadline: OffsetDateTime) -> ServiceError {
+        let now = OffsetDateTime::now_utc();
+        ServiceError::TooManyRequests {
+            message: disabled_message(deadline),
+            retry_after: Some(Duration::from_secs(retry_after_seconds(deadline, now))),
+        }
+    }
+
+    async fn record_download_throttled(&self, indexer_id: i64, retry_after: Option<Duration>) {
+        let Some(statuses) = &self.statuses else {
+            return;
+        };
+        let result = match retry_after {
+            Some(retry_after) => statuses.record_failure(indexer_id, retry_after, true).await,
+            None => statuses.record_failure_default(indexer_id).await,
+        };
+        if let Err(error) = result {
+            tracing::warn!(indexer_id, %error, "could not record indexer throttling");
+        }
+    }
+
+    async fn record_request_error(&self, indexer_id: i64, error: &IndexerRequestError) {
+        let Some(statuses) = &self.statuses else {
+            return;
+        };
+        if let Err(record_error) = statuses.record_request_error(indexer_id, error).await {
+            tracing::warn!(indexer_id, %record_error, "could not record indexer failure");
+        }
     }
 }
 
@@ -723,6 +1022,12 @@ fn duplicate_name_error() -> ServiceError {
     )])
 }
 
+fn selected_indexers_unavailable() -> ServiceError {
+    ServiceError::BadRequest(
+        "Search failed due to all selected indexers being unavailable".to_string(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,6 +1088,110 @@ mod tests {
 <link>https://indexer.example/nzb/1</link>
 </item></channel></rss>"#,
         )
+    }
+
+    #[tokio::test]
+    async fn explicitly_selected_indexer_skipped_after_queueing_is_unavailable() {
+        use crate::repositories::IndexerRepository;
+        use crate::repositories::sqlite::{SqliteIndexerRepository, SqliteIndexerStatusRepository};
+        use axum::extract::State;
+        use axum::routing::get;
+
+        let pool = crate::db::connect_memory()
+            .await
+            .expect("in-memory database");
+        let repository: Arc<dyn IndexerRepository> =
+            Arc::new(SqliteIndexerRepository::new(pool.clone()));
+        let statuses = Arc::new(IndexerStatusService::new(Arc::new(
+            SqliteIndexerStatusRepository::new(pool),
+        )));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock indexer");
+        let address = listener.local_addr().expect("mock address");
+        let slow_started = started.clone();
+        let slow_release = release.clone();
+        tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/a",
+                get(move |State(())| {
+                    let started = slow_started.clone();
+                    let release = slow_release.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+                            r#"<?xml version="1.0"?><rss version="2.0"><channel><title>Slow</title></channel></rss>"#,
+                        )
+                    }
+                }),
+            )
+            .route("/b", get(unit_rss_mock))
+            .with_state(());
+            let _ = axum::serve(listener, app).await;
+        });
+        let fields = |name: &str, path: &str| IndexerFields {
+            name: name.to_string(),
+            implementation: "newznab".to_string(),
+            protocol: "usenet".to_string(),
+            base_url: format!("http://{address}/{path}"),
+            api_key: "key".to_string(),
+            categories: Vec::new(),
+            enable: true,
+            priority: 25,
+            app_profile_id: 1,
+            tags: Vec::new(),
+        };
+        let a = repository
+            .create(fields("A", "a"), "t".into(), "t".into(), "t".into())
+            .await
+            .expect("create A");
+        let b = repository
+            .create(fields("B", "b"), "t".into(), "t".into(), "t".into())
+            .await
+            .expect("create B");
+        let mut service = IndexerService::with_status(repository, statuses.clone());
+        service.search_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        service.search_wait_signal = Some(waiting.clone());
+        let service = Arc::new(service);
+
+        let slow_service = service.clone();
+        let slow = tokio::spawn(async move {
+            slow_service
+                .search(Some("matrix"), Some(&a.id.to_string()), None, None)
+                .await
+        });
+        // Consume the slow worker's wait notification, then wait until its request is running.
+        waiting.notified().await;
+        started.notified().await;
+        let queued_service = service.clone();
+        let queued = tokio::spawn(async move {
+            queued_service
+                .search(Some("matrix"), Some(&b.id.to_string()), None, None)
+                .await
+        });
+        // The queued search has passed the initial blocked-selection filter and is waiting for
+        // the single permit; block B now so only the post-permit recheck can skip it.
+        waiting.notified().await;
+        statuses
+            .record_failure(b.id, Duration::from_secs(60), true)
+            .await
+            .expect("block B");
+        release.notify_one();
+        slow.await.expect("slow task").expect("slow search");
+        let error = queued
+            .await
+            .expect("queued task")
+            .expect_err("queued search must fail");
+        assert!(matches!(
+            error,
+            ServiceError::BadRequest(ref message)
+                if message.contains("all selected indexers being unavailable")
+        ));
     }
 
     #[tokio::test]

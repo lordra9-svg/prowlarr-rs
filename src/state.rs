@@ -2,11 +2,14 @@ use std::sync::Arc;
 
 use time::OffsetDateTime;
 
-use crate::services::{ApplicationService, ApplicationSyncService, AuthService, IndexerService};
+use crate::services::{
+    ApplicationService, ApplicationSyncService, AuthService, IndexerService, IndexerStatusService,
+};
 
 #[derive(Clone)]
 pub struct AppState {
     pub indexers: Arc<IndexerService>,
+    pub indexer_statuses: Arc<IndexerStatusService>,
     pub applications: Arc<ApplicationService>,
     pub application_sync: Arc<ApplicationSyncService>,
     pub auth: Arc<AuthService>,
@@ -18,6 +21,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         indexers: Arc<IndexerService>,
+        indexer_statuses: Arc<IndexerStatusService>,
         applications: Arc<ApplicationService>,
         application_sync: Arc<ApplicationSyncService>,
         auth: Arc<AuthService>,
@@ -26,6 +30,7 @@ impl AppState {
     ) -> Self {
         Self {
             indexers,
+            indexer_statuses,
             applications,
             application_sync,
             auth,
