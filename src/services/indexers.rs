@@ -58,6 +58,8 @@ pub struct IndexerService {
     search_slots: Arc<tokio::sync::Semaphore>,
     test_slots: Arc<tokio::sync::Semaphore>,
     download_slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    search_wait_signal: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Failure reported by a search worker, distinguishing upstream failures (which update
@@ -101,6 +103,8 @@ impl IndexerService {
             search_slots: Arc::new(tokio::sync::Semaphore::new(SEARCH_CONCURRENCY)),
             test_slots: Arc::new(tokio::sync::Semaphore::new(TEST_CONCURRENCY)),
             download_slots: Arc::new(tokio::sync::Semaphore::new(DOWNLOAD_CONCURRENCY)),
+            #[cfg(test)]
+            search_wait_signal: None,
         }
     }
 
@@ -589,7 +593,13 @@ impl IndexerService {
             let query = query.to_string();
             let offset = offset.unwrap_or(0);
             let requested_categories = requested_categories.clone();
+            #[cfg(test)]
+            let search_wait_signal = self.search_wait_signal.clone();
             tasks.spawn(async move {
+                #[cfg(test)]
+                if let Some(signal) = &search_wait_signal {
+                    signal.notify_one();
+                }
                 let _permit =
                     match tokio::time::timeout(SEARCH_SLOT_WAIT, semaphore.acquire_owned()).await {
                         Ok(Ok(permit)) => permit,
@@ -653,7 +663,10 @@ impl IndexerService {
                     );
                 }
                 let started_at = OffsetDateTime::now_utc();
-                let result = indexer_search::search_indexer(
+                // Record a failed request while this worker still holds its permit, so a queued
+                // search cannot acquire the slot, pass the blocked-status check and contact an
+                // indexer that just returned HTTP 429 before its backoff is stored.
+                let result = match indexer_search::search_indexer(
                     &client,
                     &indexer,
                     &query,
@@ -662,7 +675,22 @@ impl IndexerService {
                     &requested_categories,
                 )
                 .await
-                .map_err(SearchTaskError::Request);
+                {
+                    Ok(releases) => Ok(releases),
+                    Err(error) => {
+                        if let Some(statuses) = &statuses
+                            && let Err(record_error) =
+                                statuses.record_request_error(indexer.id, &error).await
+                        {
+                            tracing::warn!(
+                                indexer_id = indexer.id,
+                                %record_error,
+                                "could not record indexer failure"
+                            );
+                        }
+                        Err(SearchTaskError::Request(error))
+                    }
+                };
                 (indexer.id, indexer.name, started_at, result)
             });
         }
@@ -679,12 +707,11 @@ impl IndexerService {
                     self.record_success(indexer_id, started_at).await;
                     results.append(&mut releases);
                 }
-                Ok((indexer_id, name, _, Err(SearchTaskError::Request(error)))) => {
+                Ok((_, name, _, Err(SearchTaskError::Request(error)))) => {
                     tracing::warn!(indexer = %name, %error, "indexer search failed");
                     if error.http_status() == Some(429) {
                         throttled = Some(error.retry_after());
                     }
-                    self.record_request_error(indexer_id, &error).await;
                     failures.push(format!("{name}: {error}"));
                 }
                 Ok((_, name, _, Err(SearchTaskError::Skipped))) => {
@@ -1128,6 +1155,8 @@ mod tests {
             .expect("create B");
         let mut service = IndexerService::with_status(repository, statuses.clone());
         service.search_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let waiting = Arc::new(tokio::sync::Notify::new());
+        service.search_wait_signal = Some(waiting.clone());
         let service = Arc::new(service);
 
         let slow_service = service.clone();
@@ -1136,6 +1165,8 @@ mod tests {
                 .search(Some("matrix"), Some(&a.id.to_string()), None, None)
                 .await
         });
+        // Consume the slow worker's wait notification, then wait until its request is running.
+        waiting.notified().await;
         started.notified().await;
         let queued_service = service.clone();
         let queued = tokio::spawn(async move {
@@ -1143,7 +1174,9 @@ mod tests {
                 .search(Some("matrix"), Some(&b.id.to_string()), None, None)
                 .await
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The queued search has passed the initial blocked-selection filter and is waiting for
+        // the single permit; block B now so only the post-permit recheck can skip it.
+        waiting.notified().await;
         statuses
             .record_failure(b.id, Duration::from_secs(60), true)
             .await
