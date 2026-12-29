@@ -7,6 +7,7 @@ use serde::Serialize;
 use servarr_secret::is_masked_secret;
 use time::OffsetDateTime;
 
+use super::indexer_status::{disabled_message, retry_after_seconds};
 use super::{IndexerStatusService, ServiceError, ValidationError, now_rfc3339};
 use crate::indexer_search::{self, IndexerErrorKind, IndexerRequestError};
 use crate::models::{Indexer, Release};
@@ -59,6 +60,7 @@ pub struct IndexerService {
 enum SearchTaskError {
     Request(IndexerRequestError),
     Local(&'static str),
+    Skipped,
 }
 
 impl fmt::Display for SearchTaskError {
@@ -66,6 +68,7 @@ impl fmt::Display for SearchTaskError {
         match self {
             Self::Request(error) => error.fmt(formatter),
             Self::Local(message) => formatter.write_str(message),
+            Self::Skipped => formatter.write_str("indexer is blocked by failure backoff"),
         }
     }
 }
@@ -212,6 +215,16 @@ impl IndexerService {
     ) -> Result<IndexerTestResult, ServiceError> {
         let input_id = input.id.filter(|id| *id > 0);
         let fields = validate_create(input)?;
+        // Only a test of the saved configuration itself may update that indexer's status.
+        let saved = match input_id {
+            Some(id) => self.repository.get(id).await?.filter(|saved| {
+                saved.implementation == fields.implementation
+                    && saved.protocol == fields.protocol
+                    && saved.base_url == fields.base_url
+                    && saved.api_key == fields.api_key
+            }),
+            None => None,
+        };
         let indexer = Indexer {
             id: 0,
             version: 0,
@@ -253,9 +266,8 @@ impl IndexerService {
 
         match indexer_search::test_indexer_connection(&self.client, &indexer).await {
             Ok(()) => {
-                // A saved indexer is checked too; unsaved test configurations use id 0.
-                if let Some(id) = input_id {
-                    self.record_success(id).await;
+                if let Some(saved) = &saved {
+                    self.record_success(saved.id).await;
                 }
                 Ok(IndexerTestResult {
                     valid: true,
@@ -264,8 +276,8 @@ impl IndexerService {
                 })
             }
             Err(error) => {
-                if let Some(id) = input_id {
-                    self.record_search_error(id, &error).await;
+                if let Some(saved) = &saved {
+                    self.record_request_error(saved.id, &error).await;
                 }
                 Err(ServiceError::Validation(vec![ValidationError::new(
                     "baseUrl",
@@ -319,13 +331,16 @@ impl IndexerService {
             }
         };
 
-        let now = OffsetDateTime::now_utc();
+        if let Some(deadline) = self.blocked_deadline(indexer.id).await {
+            return Err(self.blocked_error(deadline));
+        }
+
         let mut response = match self.client.get(requested).send().await {
             Ok(response) => response,
             Err(error) => {
                 let reason = indexer_search::request_error(error);
                 tracing::warn!(indexer_id = indexer.id, %reason, "indexer download request failed");
-                self.record_failure_default(indexer.id).await;
+                self.record_request_error(indexer.id, &reason).await;
                 return Err(ServiceError::BadGateway(
                     "download request failed".to_string(),
                 ));
@@ -338,7 +353,10 @@ impl IndexerService {
                 return Err(ServiceError::Gone("Download failed".to_string()));
             }
             if status.as_u16() == 429 {
-                let retry_after = indexer_search::parse_retry_after(response.headers(), now);
+                let retry_after = indexer_search::parse_retry_after(
+                    response.headers(),
+                    OffsetDateTime::now_utc(),
+                );
                 self.record_download_throttled(indexer.id, retry_after)
                     .await;
                 return Err(ServiceError::TooManyRequests {
@@ -377,7 +395,7 @@ impl IndexerService {
                 Err(error) => {
                     let reason = indexer_search::request_error(error);
                     tracing::warn!(indexer_id = indexer.id, %reason, "indexer download stream failed");
-                    self.record_failure_default(indexer.id).await;
+                    self.record_request_error(indexer.id, &reason).await;
                     return Err(ServiceError::BadGateway(
                         "could not read indexer download".to_string(),
                     ));
@@ -543,6 +561,7 @@ impl IndexerService {
         for indexer in matching {
             let semaphore = self.search_slots.clone();
             let repository = self.repository.clone();
+            let statuses = self.statuses.clone();
             let client = self.client.clone();
             let query = query.to_string();
             let offset = offset.unwrap_or(0);
@@ -589,6 +608,18 @@ impl IndexerService {
                         );
                     }
                 }
+                // Another request may have recorded a rate limit while this task waited for its
+                // permit; do not send queued work to an indexer that is now blocked.
+                if let Some(statuses) = &statuses
+                    && matches!(
+                        statuses
+                            .blocked_until(indexer.id, OffsetDateTime::now_utc())
+                            .await,
+                        Ok(Some(_))
+                    )
+                {
+                    return (indexer.id, indexer.name, Err(SearchTaskError::Skipped));
+                }
                 let result = indexer_search::search_indexer(
                     &client,
                     &indexer,
@@ -615,8 +646,11 @@ impl IndexerService {
                 }
                 Ok((indexer_id, name, Err(SearchTaskError::Request(error)))) => {
                     tracing::warn!(indexer = %name, %error, "indexer search failed");
-                    self.record_search_error(indexer_id, &error).await;
+                    self.record_request_error(indexer_id, &error).await;
                     failures.push(format!("{name}: {error}"));
+                }
+                Ok((_, name, Err(SearchTaskError::Skipped))) => {
+                    tracing::debug!(indexer = %name, "indexer search skipped after backoff started");
                 }
                 Ok((_, name, Err(SearchTaskError::Local(error)))) => {
                     tracing::warn!(indexer = %name, %error, "indexer search could not run");
@@ -675,6 +709,28 @@ impl IndexerService {
         }
     }
 
+    async fn blocked_deadline(&self, indexer_id: i64) -> Option<OffsetDateTime> {
+        let statuses = self.statuses.as_ref()?;
+        match statuses
+            .blocked_until(indexer_id, OffsetDateTime::now_utc())
+            .await
+        {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                tracing::warn!(indexer_id, %error, "could not load indexer status");
+                None
+            }
+        }
+    }
+
+    fn blocked_error(&self, deadline: OffsetDateTime) -> ServiceError {
+        let now = OffsetDateTime::now_utc();
+        ServiceError::TooManyRequests {
+            message: disabled_message(deadline),
+            retry_after: Some(Duration::from_secs(retry_after_seconds(deadline, now))),
+        }
+    }
+
     async fn record_download_throttled(&self, indexer_id: i64, retry_after: Option<Duration>) {
         let Some(statuses) = &self.statuses else {
             return;
@@ -688,7 +744,7 @@ impl IndexerService {
         }
     }
 
-    async fn record_search_error(&self, indexer_id: i64, error: &IndexerRequestError) {
+    async fn record_request_error(&self, indexer_id: i64, error: &IndexerRequestError) {
         let Some(statuses) = &self.statuses else {
             return;
         };

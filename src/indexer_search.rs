@@ -247,9 +247,7 @@ pub(crate) fn parse_retry_after(
         .ok()?
         .trim();
     if let Ok(seconds) = value.parse::<u64>() {
-        if seconds == 0 {
-            return None;
-        }
+        // Zero is a valid explicit delay; keep it distinct from a missing header.
         return Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)));
     }
     // HTTP-date values use the IMF-fixdate form with a literal GMT zone, which the strict
@@ -265,10 +263,14 @@ pub(crate) fn parse_retry_after(
     if delta <= time::Duration::ZERO {
         return None;
     }
-    let seconds = u64::try_from(delta.whole_seconds()).ok()?;
-    if seconds == 0 {
-        return None;
-    }
+    let whole = u64::try_from(delta.whole_seconds()).ok()?;
+    // Round a positive sub-second delta up so a retry date less than a second away is
+    // not mistaken for a missing delay.
+    let seconds = if delta.subsec_nanoseconds() > 0 {
+        whole.saturating_add(1)
+    } else {
+        whole
+    };
     Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)))
 }
 
@@ -1014,6 +1016,43 @@ mod tests {
         assert!(parse_releases(&indexer(), "text<rss><channel/></rss>").is_err());
         assert!(parse_releases(&indexer(), "<rss><channel/></rss><![CDATA[x]]>").is_err());
         assert!(parse_releases(&indexer(), "<rss><channel/></rss><![CDATA[ ]]>").is_err());
+    }
+
+    #[test]
+    fn retry_after_zero_is_an_explicit_zero_delay() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        let now = time::OffsetDateTime::parse(
+            "2026-12-28T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert_eq!(parse_retry_after(&headers, now), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_after_http_date_rounds_subsecond_delay_up() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Tue, 28 Dec 2026 12:00:01 GMT".parse().unwrap(),
+        );
+        let now = time::OffsetDateTime::parse(
+            "2026-12-28T12:00:00.5Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_retry_after(&headers, now),
+            Some(Duration::from_secs(1))
+        );
+
+        let past = time::OffsetDateTime::parse(
+            "2026-12-28T12:00:01.5Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert_eq!(parse_retry_after(&headers, past), None);
     }
 
     #[test]

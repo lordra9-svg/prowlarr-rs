@@ -20,6 +20,8 @@ const STARTUP_GRACE_MAX_LEVEL: usize = 2;
 pub struct IndexerStatusService {
     repository: Arc<dyn IndexerStatusRepository>,
     started_at: OffsetDateTime,
+    /// Serializes status read-modify-write cycles within this process.
+    update_lock: tokio::sync::Mutex<()>,
 }
 
 struct FailureUpdate {
@@ -40,6 +42,7 @@ impl IndexerStatusService {
         Self {
             repository,
             started_at,
+            update_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -94,6 +97,7 @@ impl IndexerStatusService {
         if indexer_id <= 0 {
             return Ok(());
         }
+        let _guard = self.update_lock.lock().await;
         let Some(mut status) = self.repository.get_by_indexer(indexer_id).await? else {
             return Ok(());
         };
@@ -155,6 +159,7 @@ impl IndexerStatusService {
         if indexer_id <= 0 {
             return Ok(());
         }
+        let _guard = self.update_lock.lock().await;
         let now = OffsetDateTime::now_utc();
         let mut status =
             self.repository
@@ -181,6 +186,8 @@ fn apply_failure(
     update: FailureUpdate,
 ) {
     status.most_recent_failure = Some(format_time(now));
+    let previous_deadline =
+        parse_time(status.disabled_till.as_deref()).filter(|deadline| *deadline > now);
     let mut escalate = update.escalate;
 
     if status.escalation_level == 0 {
@@ -222,6 +229,15 @@ fn apply_failure(
             now + Duration::from_secs(ESCALATION_PERIODS_SECONDS[STARTUP_GRACE_MAX_LEVEL] as u64);
         if maximum < disabled_at {
             status.disabled_till = Some(format_time(maximum));
+        }
+    }
+
+    // A concurrent failure may already have recorded a later upstream retry deadline; never
+    // shorten it with a shorter heuristic backoff.
+    if let Some(previous) = previous_deadline {
+        let current = parse_time(status.disabled_till.as_deref());
+        if current.is_none_or(|current| current < previous) {
+            status.disabled_till = Some(format_time(previous));
         }
     }
 }
@@ -271,6 +287,7 @@ fn format_time(value: OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repositories::IndexerRepository;
 
     fn epoch() -> OffsetDateTime {
         OffsetDateTime::parse("2026-12-28T12:00:00Z", &Rfc3339).expect("timestamp")
@@ -380,6 +397,93 @@ mod tests {
             parse_time(value.disabled_till.as_deref()),
             Some(now + Duration::from_secs(300))
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_failures_do_not_lose_an_escalation_step() {
+        let pool = crate::db::connect_memory()
+            .await
+            .expect("in-memory database");
+        let indexers = crate::repositories::sqlite::SqliteIndexerRepository::new(pool.clone());
+        let created = indexers
+            .create(
+                crate::repositories::IndexerFields {
+                    name: "Concurrent".to_string(),
+                    implementation: "newznab".to_string(),
+                    protocol: "usenet".to_string(),
+                    base_url: "https://indexer.example/api".to_string(),
+                    api_key: "secret".to_string(),
+                    categories: Vec::new(),
+                    enable: true,
+                    priority: 25,
+                    app_profile_id: 1,
+                    tags: Vec::new(),
+                },
+                "2026-12-28T11:00:00Z".to_string(),
+                "2026-12-28T11:00:00Z".to_string(),
+                "2026-12-28T11:00:00Z".to_string(),
+            )
+            .await
+            .expect("seed indexer");
+        let repository =
+            Arc::new(crate::repositories::sqlite::SqliteIndexerStatusRepository::new(pool));
+        let started_at = epoch() - Duration::from_secs(3600);
+        let service = IndexerStatusService::with_started_at(repository.clone(), started_at);
+        let now = OffsetDateTime::now_utc();
+        let mut seeded = status(2, &format_time(now - Duration::from_secs(1800)));
+        seeded.indexer_id = created.id;
+        repository.upsert(&seeded).await.expect("seed status");
+
+        let (first, second) = tokio::join!(
+            service.record_failure(created.id, Duration::ZERO, false),
+            service.record_failure(created.id, Duration::ZERO, false)
+        );
+        first.expect("first failure");
+        second.expect("second failure");
+
+        let stored = repository
+            .get_by_indexer(created.id)
+            .await
+            .expect("load status")
+            .expect("status row");
+        assert_eq!(stored.escalation_level, 4);
+    }
+
+    #[test]
+    fn later_failure_does_not_shorten_an_active_deadline() {
+        let now = epoch();
+        let mut value = status(1, "2026-12-28T11:30:00Z");
+        value.disabled_till = Some("2026-12-28T12:10:32Z".to_string());
+
+        // This failure's own backoff would be 300s; the already-recorded 632s deadline wins.
+        apply_failure(
+            &mut value,
+            now - Duration::from_secs(3600),
+            now,
+            failure(Duration::ZERO, true, false),
+        );
+
+        assert_eq!(
+            parse_time(value.disabled_till.as_deref()),
+            Some(now + Duration::from_secs(632))
+        );
+    }
+
+    #[test]
+    fn exact_retry_after_zero_records_an_elapsed_deadline() {
+        let now = epoch();
+        let mut value = status(1, "2026-12-28T11:30:00Z");
+
+        apply_failure(
+            &mut value,
+            now - Duration::from_secs(3600),
+            now,
+            failure(Duration::ZERO, false, true),
+        );
+
+        // The recorded deadline is now (already elapsed), so the indexer is not blocked.
+        assert_eq!(parse_time(value.disabled_till.as_deref()), Some(now));
+        assert!(!is_disabled_at(&value, now));
     }
 
     #[test]

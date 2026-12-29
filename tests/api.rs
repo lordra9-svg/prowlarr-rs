@@ -3833,6 +3833,147 @@ async fn proxy_download_rate_limit_records_backoff_and_returns_429() {
     assert!((620..=632).contains(&remaining), "remaining {remaining}");
 }
 
+async fn zero_retry_after_mock() -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, "0")],
+        "slow down",
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn retry_after_zero_records_no_block() {
+    let app = test_app().await;
+    let upstream = start_mock(
+        Router::new()
+            .route("/api", get(zero_retry_after_mock))
+            .route("/nzb/limited", get(zero_retry_after_mock)),
+    )
+    .await;
+    let indexer = create_indexer(&app, "Zero Retry", "newznab", &upstream).await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    let response = search(&app, "/api/v1/search?query=matrix").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response_json(get_authed(&app, "/api/v1/indexerstatus").await).await,
+        json!([])
+    );
+
+    // The next request is not blocked.
+    let again = search(&app, "/api/v1/search?query=matrix").await;
+    assert_eq!(again.status(), StatusCode::BAD_GATEWAY);
+
+    let origin = upstream.trim_end_matches("/api").to_string();
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("link", &format!("{origin}/nzb/limited"))
+        .append_pair("apikey", API_KEY)
+        .finish();
+    let download = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/{id}/download?{encoded}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(download.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(download.headers().get(header::RETRY_AFTER).is_none());
+    assert!(
+        response_json(get_authed(&app, "/api/v1/indexerstatus").await)
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn draft_indexer_test_does_not_touch_saved_status() {
+    let app = test_app().await;
+    let failing_url = start_mock(Router::new().route("/api", get(failing_mock))).await;
+    let indexer = create_indexer(&app, "Saved Draft", "newznab", &failing_url).await;
+    let id = indexer["id"].as_i64().unwrap();
+
+    // A matching saved test records a failure.
+    let matching = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/indexer/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "name": "Saved Draft",
+                        "implementation": "newznab",
+                        "baseUrl": failing_url,
+                        "apiKey": "secret-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(matching.status(), StatusCode::BAD_REQUEST);
+    let rows = response_json(get_authed(&app, "/api/v1/indexerstatus").await).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    let deadline_before = rows[0]["disabledTill"].clone();
+
+    // A draft with a different API key reusing the saved id changes nothing.
+    let draft = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/indexer/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "name": "Saved Draft",
+                        "implementation": "newznab",
+                        "baseUrl": failing_url,
+                        "apiKey": "other-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(draft.status(), StatusCode::BAD_REQUEST);
+    let rows = response_json(get_authed(&app, "/api/v1/indexerstatus").await).await;
+    assert_eq!(rows[0]["disabledTill"], deadline_before);
+
+    // A successful draft against another endpoint does not clear the saved block.
+    let working_url = start_mock(Router::new().route("/api", get(newznab_mock))).await;
+    let other = app
+        .clone()
+        .oneshot(
+            authed(Request::post("/api/v1/indexer/test"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "id": id,
+                        "name": "Saved Draft",
+                        "implementation": "newznab",
+                        "baseUrl": working_url,
+                        "apiKey": "secret-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+    let rows = response_json(get_authed(&app, "/api/v1/indexerstatus").await).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["disabledTill"], deadline_before);
+}
+
 #[tokio::test]
 async fn saved_indexer_test_failure_records_status() {
     let app = test_app().await;

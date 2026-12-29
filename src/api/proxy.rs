@@ -108,7 +108,7 @@ pub async fn newznab(
                         })
                         .collect::<Vec<_>>();
                     if let Some(response) =
-                        blocked_response(&state, id, OffsetDateTime::now_utc()).await
+                        blocked_response_after_search(&state, id, OffsetDateTime::now_utc()).await
                     {
                         return response;
                     }
@@ -125,7 +125,7 @@ pub async fn newznab(
                 }
                 Err(error) => {
                     if let Some(response) =
-                        blocked_response(&state, id, OffsetDateTime::now_utc()).await
+                        blocked_response_after_search(&state, id, OffsetDateTime::now_utc()).await
                     {
                         return response;
                     }
@@ -157,6 +157,8 @@ pub async fn download(
     if let Some(response) = blocked_response(&state, id, OffsetDateTime::now_utc()).await {
         return response;
     }
+    // The service re-checks the backoff window after acquiring a download slot and returns
+    // 429 if the indexer became blocked while this request waited.
     let Some(link) = params
         .get("link")
         .map(String::as_str)
@@ -230,16 +232,35 @@ async fn authorize(
 }
 
 async fn blocked_response(state: &AppState, id: i64, now: OffsetDateTime) -> Option<Response> {
-    let deadline = match state.indexer_statuses.blocked_until(id, now).await {
-        Ok(deadline) => deadline?,
+    match state.indexer_statuses.blocked_until(id, now).await {
+        Ok(deadline) => deadline.map(|deadline| blocked_xml(deadline, now)),
         Err(error) => {
             tracing::warn!(indexer_id = id, %error, "could not load indexer status");
-            return Some(xml_response(
+            Some(xml_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 indexer_proxy::error_xml(900, "Could not load indexer status"),
-            ));
+            ))
         }
-    };
+    }
+}
+
+/// Post-search block check: returns 429 when the indexer became blocked while the search ran,
+/// but a status-lookup failure must not replace completed search results or mask the error.
+async fn blocked_response_after_search(
+    state: &AppState,
+    id: i64,
+    now: OffsetDateTime,
+) -> Option<Response> {
+    match state.indexer_statuses.blocked_until(id, now).await {
+        Ok(deadline) => deadline.map(|deadline| blocked_xml(deadline, now)),
+        Err(error) => {
+            tracing::warn!(indexer_id = id, %error, "could not load indexer status after search");
+            None
+        }
+    }
+}
+
+fn blocked_xml(deadline: OffsetDateTime, now: OffsetDateTime) -> Response {
     let retry_after = retry_after_seconds(deadline, now);
     let mut response = xml_response(
         StatusCode::TOO_MANY_REQUESTS,
@@ -250,7 +271,7 @@ async fn blocked_response(state: &AppState, id: i64, now: OffsetDateTime) -> Opt
     {
         response.headers_mut().insert("retry-after", value);
     }
-    Some(response)
+    response
 }
 
 async fn enabled_indexer(state: &AppState, id: i64) -> Result<Indexer, Response> {
