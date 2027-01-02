@@ -14,9 +14,51 @@ pub struct Indexer {
     pub enable: bool,
     pub priority: i32,
     pub app_profile_id: i64,
+    pub tags: Vec<i32>,
     pub added: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerStatus {
+    pub id: i64,
+    pub indexer_id: i64,
+    pub initial_failure: Option<String>,
+    pub most_recent_failure: Option<String>,
+    pub escalation_level: i32,
+    pub disabled_till: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Application {
+    pub id: i64,
+    pub version: i64,
+    pub name: String,
+    pub implementation: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub prowlarr_url: String,
+    pub sync_level: String,
+    pub sync_categories: Vec<i32>,
+    pub tags: Vec<i32>,
+    pub added: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppIndexerMap {
+    pub id: i64,
+    pub app_id: i64,
+    pub indexer_id: i64,
+    pub remote_indexer_id: i64,
+    pub remote_indexer_name: String,
+    pub destination: String,
+    pub prowlarr_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

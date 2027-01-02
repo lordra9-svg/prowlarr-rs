@@ -52,12 +52,19 @@ pub fn build_search_url(
     query: &str,
     limit: u32,
     offset: u32,
+    requested_categories: &[i32],
 ) -> Result<String, String> {
     let mut url = url::Url::parse(&indexer.base_url).map_err(|error| error.to_string())?;
     let limit = limit.clamp(1, MAX_SEARCH_LIMIT).to_string();
     let offset = offset.to_string();
-    let categories = indexer
-        .categories
+    let mut selected_categories = if requested_categories.is_empty() {
+        indexer.categories.clone()
+    } else {
+        requested_categories.to_vec()
+    };
+    selected_categories.sort_unstable();
+    selected_categories.dedup();
+    let categories = selected_categories
         .iter()
         .map(i32::to_string)
         .collect::<Vec<_>>()
@@ -66,7 +73,9 @@ pub fn build_search_url(
     {
         let mut pairs = url.query_pairs_mut();
         pairs.append_pair("t", "search");
-        pairs.append_pair("q", query);
+        if !query.is_empty() {
+            pairs.append_pair("q", query);
+        }
         pairs.append_pair("apikey", &indexer.api_key);
         pairs.append_pair("extended", "1");
         pairs.append_pair("limit", &limit);
@@ -91,20 +100,82 @@ pub fn build_caps_url(indexer: &Indexer) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+/// How an indexer request failed, used to update indexer health and backoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexerErrorKind {
+    /// DNS or connection failure; upstream records this without escalating backoff.
+    Connection,
+    Timeout,
+    Http {
+        status: u16,
+        retry_after: Option<Duration>,
+    },
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexerRequestError {
+    kind: IndexerErrorKind,
+    message: String,
+}
+
+impl IndexerRequestError {
+    pub(crate) fn new(kind: IndexerErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> IndexerErrorKind {
+        self.kind
+    }
+
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self.kind {
+            IndexerErrorKind::Http { retry_after, .. } => retry_after,
+            _ => None,
+        }
+    }
+
+    pub fn http_status(&self) -> Option<u16> {
+        match self.kind {
+            IndexerErrorKind::Http { status, .. } => Some(status),
+            _ => None,
+        }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        Self::new(IndexerErrorKind::Other, message)
+    }
+}
+
+impl std::fmt::Display for IndexerRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for IndexerRequestError {}
+
 pub async fn search_indexer(
     client: &reqwest::Client,
     indexer: &Indexer,
     query: &str,
     limit: u32,
     offset: u32,
-) -> Result<Vec<Release>, String> {
+    requested_categories: &[i32],
+) -> Result<Vec<Release>, IndexerRequestError> {
     if indexer.implementation == "cardigann" {
-        return Err("Cardigann definitions are not supported yet".to_string());
+        return Err(IndexerRequestError::other(
+            "Cardigann definitions are not supported yet",
+        ));
     }
 
-    let url = build_search_url(indexer, query, limit, offset)?;
+    let url = build_search_url(indexer, query, limit, offset, requested_categories)
+        .map_err(IndexerRequestError::other)?;
     let body = fetch_xml(client, &url).await?;
-    let mut releases = parse_releases(indexer, &body)?;
+    let mut releases = parse_releases(indexer, &body).map_err(IndexerRequestError::other)?;
     releases.truncate(MAX_RESULTS);
     Ok(releases)
 }
@@ -112,17 +183,19 @@ pub async fn search_indexer(
 pub async fn test_indexer_connection(
     client: &reqwest::Client,
     indexer: &Indexer,
-) -> Result<(), String> {
+) -> Result<(), IndexerRequestError> {
     if indexer.implementation == "cardigann" {
-        return Err("Cardigann definitions are not supported yet".to_string());
+        return Err(IndexerRequestError::other(
+            "Cardigann definitions are not supported yet",
+        ));
     }
 
-    let url = build_caps_url(indexer)?;
+    let url = build_caps_url(indexer).map_err(IndexerRequestError::other)?;
     let body = fetch_xml(client, &url).await?;
-    parse_caps(&body)
+    parse_caps(&body).map_err(IndexerRequestError::other)
 }
 
-async fn fetch_xml(client: &reqwest::Client, url: &str) -> Result<String, String> {
+async fn fetch_xml(client: &reqwest::Client, url: &str) -> Result<String, IndexerRequestError> {
     let response = client
         .get(url)
         .header(
@@ -135,33 +208,81 @@ async fn fetch_xml(client: &reqwest::Client, url: &str) -> Result<String, String
 
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("indexer returned HTTP {}", status.as_u16()));
+        let retry_after = parse_retry_after(response.headers(), time::OffsetDateTime::now_utc());
+        return Err(IndexerRequestError::new(
+            IndexerErrorKind::Http {
+                status: status.as_u16(),
+                retry_after,
+            },
+            format!("indexer returned HTTP {}", status.as_u16()),
+        ));
     }
 
     let mut response = response;
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(request_error)? {
         if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(format!(
+            return Err(IndexerRequestError::other(format!(
                 "indexer response exceeds {} bytes",
                 MAX_RESPONSE_BYTES
-            ));
+            )));
         }
         bytes.extend_from_slice(&chunk);
     }
 
-    String::from_utf8(bytes).map_err(|_| "indexer response is not valid UTF-8".to_string())
+    String::from_utf8(bytes)
+        .map_err(|_| IndexerRequestError::other("indexer response is not valid UTF-8"))
 }
 
-fn request_error(error: reqwest::Error) -> String {
-    if error.is_timeout() {
-        "request timed out".to_string()
-    } else if error.is_connect() {
-        "could not connect to indexer".to_string()
-    } else if error.is_decode() {
-        "could not read indexer response".to_string()
+/// Upper bound for a server supplied Retry-After, matching the longest escalation period.
+const MAX_RETRY_AFTER_SECONDS: u64 = 24 * 60 * 60;
+
+pub(crate) fn parse_retry_after(
+    headers: &reqwest::header::HeaderMap,
+    now: time::OffsetDateTime,
+) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        // Zero is a valid explicit delay; keep it distinct from a missing header.
+        return Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)));
+    }
+    // HTTP-date values use the IMF-fixdate form with a literal GMT zone, which the strict
+    // RFC 2822 parser rejects; rewrite the zone and parse the remainder.
+    let normalized = value
+        .strip_suffix(" GMT")
+        .map(|prefix| format!("{prefix} +0000"))
+        .unwrap_or_else(|| value.to_string());
+    let when =
+        time::OffsetDateTime::parse(&normalized, &time::format_description::well_known::Rfc2822)
+            .ok()?;
+    let delta = when - now;
+    if delta <= time::Duration::ZERO {
+        return None;
+    }
+    let whole = u64::try_from(delta.whole_seconds()).ok()?;
+    // Round a positive sub-second delta up so a retry date less than a second away is
+    // not mistaken for a missing delay.
+    let seconds = if delta.subsec_nanoseconds() > 0 {
+        whole.saturating_add(1)
     } else {
-        "indexer request failed".to_string()
+        whole
+    };
+    Some(Duration::from_secs(seconds.min(MAX_RETRY_AFTER_SECONDS)))
+}
+
+pub(crate) fn request_error(error: reqwest::Error) -> IndexerRequestError {
+    if error.is_timeout() {
+        IndexerRequestError::new(IndexerErrorKind::Timeout, "request timed out")
+    } else if error.is_connect() {
+        IndexerRequestError::new(IndexerErrorKind::Connection, "could not connect to indexer")
+    } else if error.is_decode() {
+        IndexerRequestError::other("could not read indexer response")
+    } else {
+        IndexerRequestError::other("indexer request failed")
     }
 }
 
@@ -676,6 +797,7 @@ mod tests {
             enable: true,
             priority: 25,
             app_profile_id: 1,
+            tags: Vec::new(),
             added: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
@@ -684,7 +806,7 @@ mod tests {
 
     #[test]
     fn builds_encoded_search_url_with_categories_and_paging() {
-        let url = build_search_url(&indexer(), "The Matrix 1999", 250, 50).unwrap();
+        let url = build_search_url(&indexer(), "The Matrix 1999", 250, 50, &[]).unwrap();
         let parsed = url::Url::parse(&url).unwrap();
         let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
 
@@ -708,13 +830,31 @@ mod tests {
     fn omits_empty_categories_and_zero_offset() {
         let mut value = indexer();
         value.categories.clear();
-        let url = build_search_url(&value, "Matrix", 9999, 0).unwrap();
+        let url = build_search_url(&value, "Matrix", 9999, 0, &[]).unwrap();
         let parsed = url::Url::parse(&url).unwrap();
         let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
 
         assert!(!pairs.contains_key("cat"));
         assert!(!pairs.contains_key("offset"));
         assert_eq!(pairs.get("limit").map(String::as_str), Some("1000"));
+    }
+
+    #[test]
+    fn omits_query_parameter_for_recent_feed_requests() {
+        let url = build_search_url(&indexer(), "", 100, 0, &[5000]).unwrap();
+        let parsed = url::Url::parse(&url).unwrap();
+        let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert!(!pairs.contains_key("q"));
+        assert_eq!(pairs.get("t").map(String::as_str), Some("search"));
+        assert_eq!(pairs.get("cat").map(String::as_str), Some("5000"));
+    }
+
+    #[test]
+    fn requested_categories_override_configured_categories() {
+        let url = build_search_url(&indexer(), "Matrix", 10, 0, &[5000, 2040, 5000]).unwrap();
+        let parsed = url::Url::parse(&url).unwrap();
+        let pairs: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("cat").map(String::as_str), Some("2040,5000"));
     }
 
     #[test]
@@ -876,6 +1016,43 @@ mod tests {
         assert!(parse_releases(&indexer(), "text<rss><channel/></rss>").is_err());
         assert!(parse_releases(&indexer(), "<rss><channel/></rss><![CDATA[x]]>").is_err());
         assert!(parse_releases(&indexer(), "<rss><channel/></rss><![CDATA[ ]]>").is_err());
+    }
+
+    #[test]
+    fn retry_after_zero_is_an_explicit_zero_delay() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, "0".parse().unwrap());
+        let now = time::OffsetDateTime::parse(
+            "2026-12-28T12:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert_eq!(parse_retry_after(&headers, now), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn retry_after_http_date_rounds_subsecond_delay_up() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            "Tue, 28 Dec 2026 12:00:01 GMT".parse().unwrap(),
+        );
+        let now = time::OffsetDateTime::parse(
+            "2026-12-28T12:00:00.5Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_retry_after(&headers, now),
+            Some(Duration::from_secs(1))
+        );
+
+        let past = time::OffsetDateTime::parse(
+            "2026-12-28T12:00:01.5Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        assert_eq!(parse_retry_after(&headers, past), None);
     }
 
     #[test]
