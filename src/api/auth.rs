@@ -4,6 +4,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use servarr_auth::{clear_session_cookie, session_cookie, session_cookie_value};
 
 use crate::AppState;
 use crate::error::ApiError;
@@ -35,7 +36,11 @@ pub async fn setup(
         .setup(&credentials.username, &credentials.password)
         .await?;
 
-    let cookie = session_cookie(&token, state.auth.secure_cookies());
+    let cookie = session_cookie(
+        crate::services::auth::SESSION_COOKIE,
+        &token,
+        state.auth.secure_cookies(),
+    );
 
     Ok((
         StatusCode::CREATED,
@@ -54,7 +59,11 @@ pub async fn login(
         .login(&credentials.username, &credentials.password)
         .await?;
 
-    let cookie = session_cookie(&token, state.auth.secure_cookies());
+    let cookie = session_cookie(
+        crate::services::auth::SESSION_COOKIE,
+        &token,
+        state.auth.secure_cookies(),
+    );
 
     Ok((StatusCode::OK, [(header::SET_COOKIE, cookie)], Json(user)).into_response())
 }
@@ -67,7 +76,10 @@ pub async fn logout(
         state.auth.logout(&token).await?;
     }
 
-    let cookie = clear_cookie(state.auth.secure_cookies());
+    let cookie = clear_session_cookie(
+        crate::services::auth::SESSION_COOKIE,
+        state.auth.secure_cookies(),
+    );
 
     Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response())
 }
@@ -113,35 +125,5 @@ pub async fn require_auth(
 fn cookie_token(headers: &HeaderMap) -> Option<String> {
     let cookies = headers.get(header::COOKIE)?.to_str().ok()?;
 
-    cookies.split(';').find_map(|cookie| {
-        let (name, value) = cookie.trim().split_once('=')?;
-
-        if name == crate::services::auth::SESSION_COOKIE {
-            Some(value.to_string())
-        } else {
-            None
-        }
-    })
-}
-
-fn session_cookie(token: &str, secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
-
-    format!(
-        "{}={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
-        crate::services::auth::SESSION_COOKIE,
-        token,
-        60 * 60 * 24 * 7,
-        secure
-    )
-}
-
-fn clear_cookie(secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
-
-    format!(
-        "{}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{}",
-        crate::services::auth::SESSION_COOKIE,
-        secure
-    )
+    session_cookie_value(cookies, crate::services::auth::SESSION_COOKIE).map(str::to_string)
 }

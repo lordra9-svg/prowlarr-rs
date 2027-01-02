@@ -1,8 +1,7 @@
 use serde::Serialize;
+pub use servarr_secret::MASKED_SECRET;
 
 use crate::models::Indexer;
-
-pub const MASKED_SECRET: &str = "********";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,7 +55,7 @@ impl From<&Indexer> for IndexerResource {
             enable: indexer.enable,
             priority: indexer.priority,
             app_profile_id: indexer.app_profile_id,
-            tags: Vec::new(),
+            tags: indexer.tags.clone(),
             added: indexer.added.clone(),
             updated: indexer.updated_at.clone(),
         }
